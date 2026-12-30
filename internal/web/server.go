@@ -120,6 +120,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/analyze-yaml", s.handleAPIAnalyzeYAML)
 	s.mux.HandleFunc("GET /auth/github", s.handleAuthGitHub)
 	s.mux.HandleFunc("GET /auth/github/callback", s.handleAuthCallback)
+	s.mux.HandleFunc("POST /auth/dev-login", s.handleAuthDevLogin)
 	s.mux.HandleFunc("GET /auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("GET /api/v1/session", s.handleAPISession)
 	s.mux.HandleFunc("POST /api/v1/billing/checkout", s.handleBillingCheckout)

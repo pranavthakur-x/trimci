@@ -10,11 +10,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/trimci/trimci/internal/apperr"
+	"github.com/trimci/trimci/internal/guard"
 )
+
+var reValidGitHubHandle = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
 
 const sessionCookie = "trimci_session"
 
@@ -29,11 +33,18 @@ func (s *Server) oauthEnabled() bool {
 }
 
 func (s *Server) sessionSecret() []byte {
-	return []byte(strings.TrimSpace(s.cfg.SessionSecret))
+	if secret := strings.TrimSpace(s.cfg.SessionSecret); secret != "" {
+		return []byte(secret)
+	}
+	if !s.oauthEnabled() {
+		return []byte("trimci-local-dev-session")
+	}
+	return nil
 }
 
 func (s *Server) currentUser(r *http.Request) (sessionUser, bool) {
-	if !s.oauthEnabled() {
+	secret := s.sessionSecret()
+	if len(secret) == 0 {
 		return sessionUser{}, false
 	}
 	c, err := r.Cookie(sessionCookie)
@@ -44,7 +55,7 @@ func (s *Server) currentUser(r *http.Request) (sessionUser, bool) {
 	if len(parts) != 2 {
 		return sessionUser{}, false
 	}
-	mac := hmac.New(sha256.New, s.sessionSecret())
+	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write([]byte(parts[0]))
 	if !hmac.Equal([]byte(parts[1]), []byte(hex.EncodeToString(mac.Sum(nil)))) {
 		return sessionUser{}, false
@@ -109,7 +120,7 @@ func (s *Server) canSeeOwner(user sessionUser, fullName string) bool {
 
 func (s *Server) handleAuthGitHub(w http.ResponseWriter, r *http.Request) {
 	if !s.oauthEnabled() {
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, "/login?mode=local", http.StatusFound)
 		return
 	}
 	stateBytes := make([]byte, 16)
@@ -153,15 +164,72 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/app", http.StatusFound)
 }
 
+func (s *Server) handleAuthDevLogin(w http.ResponseWriter, r *http.Request) {
+	if s.oauthEnabled() {
+		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAuthDevLogin", "local dev sign-in is disabled when GitHub OAuth is configured"))
+		return
+	}
+	if !guard.VerifySameOriginBrowserPOST(r) {
+		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAuthDevLogin", "cross-origin POST rejected"))
+		return
+	}
+	var req struct {
+		Login string `json:"login"`
+		Org   string `json:"org"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "could not read request body"))
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 && json.Unmarshal(raw, &req) != nil {
+		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "invalid JSON payload"))
+		return
+	}
+	login := strings.TrimSpace(strings.TrimPrefix(req.Login, "@"))
+	if login == "" {
+		login = "local-dev"
+	}
+	if !reValidGitHubHandle.MatchString(login) {
+		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "enter a valid GitHub username (letters, numbers, hyphens)"))
+		return
+	}
+	orgs := []string{login}
+	if org := strings.TrimSpace(strings.TrimPrefix(req.Org, "@")); org != "" {
+		if !reValidGitHubHandle.MatchString(org) {
+			writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "enter a valid GitHub organization name"))
+			return
+		}
+		if !strings.EqualFold(org, login) {
+			orgs = append(orgs, org)
+		}
+	} else {
+		orgs = append(orgs, "acme-cloud")
+	}
+
+	user := sessionUser{Login: login, Orgs: orgs}
+	s.writeSession(w, user)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"oauth_required":     false,
+		"dev_login_enabled":  true,
+		"ai_configured":      s.assistClient().Enabled(),
+		"signed_in":          true,
+		"login":              user.Login,
+		"orgs":               user.Orgs,
+		"billing_configured": strings.TrimSpace(s.cfg.StripeSecretKey) != "" && (strings.TrimSpace(s.cfg.StripePricePro) != "" || strings.TrimSpace(s.cfg.StripePriceTeam) != ""),
+	})
+}
+
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
-	http.Redirect(w, r, "/", http.StatusFound)
+	http.Redirect(w, r, "/login", http.StatusFound)
 }
 
 func (s *Server) handleAPISession(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.currentUser(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"oauth_required":     s.oauthEnabled(),
+		"dev_login_enabled":  !s.oauthEnabled(),
 		"ai_configured":      s.assistClient().Enabled(),
 		"signed_in":          ok,
 		"login":              user.Login,

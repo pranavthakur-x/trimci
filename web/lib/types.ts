@@ -76,6 +76,7 @@ export type Dashboard = {
 
 export type Session = {
   oauth_required: boolean;
+  dev_login_enabled?: boolean;
   signed_in: boolean;
   login: string;
   orgs: string[] | null;

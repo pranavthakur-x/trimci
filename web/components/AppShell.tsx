@@ -182,26 +182,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         <div className="side-foot">
           <div className="side-scenery" aria-hidden="true" />
-          {session.oauth_required ? (
-            session.signed_in ? (
-              <div className="side-account">
-                <span className="side-user">{session.login}</span>
-                {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-                <a href="/auth/logout">Sign out</a>
-              </div>
-            ) : (
-              <>
-                {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-                <a className="side-account" href="/auth/github">
-                  Sign in with GitHub
-                </a>
-              </>
-            )
-          ) : (
+          {session.signed_in ? (
             <div className="side-account">
-              <span className="side-user-dot" aria-hidden="true" />
-              Local workspace
+              <span className="side-user">@{session.login}</span>
+              {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+              <a href="/auth/logout">Sign out</a>
             </div>
+          ) : (
+            <Link className="side-account" href="/login">
+              <span className="side-user-dot" aria-hidden="true" />
+              Sign in
+            </Link>
           )}
         </div>
       </aside>

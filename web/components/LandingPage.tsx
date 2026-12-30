@@ -112,10 +112,22 @@ export function LandingPage() {
             <a href="#faq">FAQ</a>
           </nav>
           <div className="mast-actions">
-            <Link className="site-btn ink small" href={signIn ? "/auth/github" : "/app"} prefetch={false}>
-              {signIn ? "Sign in with GitHub" : "Open workspace"}
-              <ArrowUpRight size={16} />
-            </Link>
+            {session.signed_in ? (
+              <Link className="site-btn ink small" href="/app" prefetch={false}>
+                Open workspace
+                <ArrowUpRight size={16} />
+              </Link>
+            ) : (
+              <>
+                <Link className="site-btn cloud small" href="/login" style={{ marginRight: 8 }}>
+                  Sign in
+                </Link>
+                <Link className="site-btn ink small" href="/register">
+                  Get started
+                  <ArrowUpRight size={16} />
+                </Link>
+              </>
+            )}
             <button
               className="nav-toggle"
               aria-expanded={menu}
