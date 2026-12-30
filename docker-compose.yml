@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: trimci
+      POSTGRES_PASSWORD: trimci_local_dev_password
+      POSTGRES_DB: trimci
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trimci -d trimci"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - trimci_pgdata:/var/lib/postgresql/data
+
+  trimci-server:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgres://trimci:trimci_local_dev_password@postgres:5432/trimci?sslmode=disable"
+      GITHUB_WEBHOOK_SECRET: "${GITHUB_WEBHOOK_SECRET:-}"
+      STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
+      GITHUB_APP_ID: "${GITHUB_APP_ID:-0}"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+    ports:
+      - "8080:8080"
+
+volumes:
+  trimci_pgdata:

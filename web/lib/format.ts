@@ -1,0 +1,103 @@
+import { RULE_SUMMARIES, RULE_TITLES } from "./copy";
+import type { Dashboard, Finding, RepoView } from "./types";
+
+export function money(n: number) {
+  return "$" + Number(n || 0).toFixed(2);
+}
+
+export function money3(n: number) {
+  return "$" + Number(n || 0).toFixed(3);
+}
+
+export function splitRepo(fullName: string) {
+  const parts = String(fullName || "").split("/");
+  if (parts.length < 2) return { owner: "", name: fullName || "" };
+  return { owner: parts[0], name: parts.slice(1).join("/") };
+}
+
+export function repoHref(fullName: string, suffix = "") {
+  const { owner, name } = splitRepo(fullName);
+  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}${suffix}`;
+}
+
+export function workflowFile(path: string) {
+  const parts = String(path || "").split("/");
+  return parts[parts.length - 1] || path;
+}
+
+export function displayTitle(f: Finding) {
+  return RULE_TITLES[f.rule_id] || String(f.title || "").replace(/`/g, "");
+}
+
+export function issueSummary(f: Finding) {
+  if (RULE_SUMMARIES[f.rule_id]) return RULE_SUMMARIES[f.rule_id];
+  return String(f.rationale || "").replace(/`/g, "");
+}
+
+export function repoFindings(dash: Dashboard, repoID: number) {
+  return (dash.findings || []).filter((f) => f.repo_id === repoID);
+}
+
+export function openIssueCount(dash: Dashboard, repoID: number) {
+  return repoFindings(dash, repoID).filter((f) => f.status === "open").length;
+}
+
+export function possibleSavings(dash: Dashboard, repoID: number) {
+  return repoFindings(dash, repoID)
+    .filter((f) => f.status === "open" || f.status === "pr_created")
+    .reduce((sum, f) => sum + Number(f.est_monthly_savings_usd || 0), 0);
+}
+
+export function confirmedSavings(dash: Dashboard, repoID: number) {
+  return (dash.realized_savings || [])
+    .filter((rs) => rs.repo_id === repoID)
+    .reduce((sum, rs) => sum + Number(rs.realized_monthly_usd || 0), 0);
+}
+
+export function topIssue(dash: Dashboard, repoID: number) {
+  return repoFindings(dash, repoID)
+    .filter((f) => f.status === "open")
+    .sort((a, b) => Number(b.est_monthly_savings_usd || 0) - Number(a.est_monthly_savings_usd || 0))[0] || null;
+}
+
+export function findRepo(dash: Dashboard, owner: string, name: string) {
+  const full = `${owner}/${name}`;
+  return (dash.repositories || []).find((rv) => rv.repository.full_name === full) || null;
+}
+
+export function statusTitle(status: string) {
+  if (status === "ignored") return "Dismissed";
+  if (status === "open") return "To do";
+  if (status === "pr_created") return "In progress";
+  if (status === "snoozed") return "Later";
+  if (status === "resolved") return "Done";
+  return status;
+}
+
+export function repoInitial(name: string) {
+  const ch = String(name || "").trim().charAt(0);
+  return ch ? ch.toUpperCase() : "?";
+}
+
+export function rewriteRegression(text: string) {
+  const raw = String(text || "");
+  if (raw.includes("concurrency") && raw.toLowerCase().includes("cancel")) {
+    return "This pull request removes automatic cancellation of outdated runs, so older commits can keep using CI minutes.";
+  }
+  if (raw.includes("paths") && raw.includes("pull_request")) {
+    return "This pull request removes the path filter, so documentation-only changes will run the full workflow.";
+  }
+  const rate = /increased from `?\$([0-9.]+)`? to `?\$([0-9.]+)`?/.exec(raw);
+  if (rate) {
+    return `The estimated cost per run increased from $${rate[1]} to $${rate[2]}.`;
+  }
+  return raw.replace(/`/g, "");
+}
+
+export function cacheSentence(rv: RepoView) {
+  const used = Number(rv.cache_active_gb || 0).toFixed(1);
+  if (rv.near_ten_gb_cliff) {
+    return `This repository is using ${used} GB of the 10 GB cache limit, which is close to full.`;
+  }
+  return `This repository is using ${used} GB of the 10 GB cache limit.`;
+}

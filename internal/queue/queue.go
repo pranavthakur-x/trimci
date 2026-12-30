@@ -1,0 +1,423 @@
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"runtime/debug"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/trimci/trimci/internal/apperr"
+	"github.com/trimci/trimci/internal/obs"
+)
+
+// JobKind enumerates typed background tasks processed by TrimCI workers.
+type JobKind string
+
+const (
+	JobRepoBackfillAndAudit JobKind = "repo_backfill_and_audit"
+	JobBenchmarkEval        JobKind = "pr_benchmark_eval"
+	JobCheckboxAction       JobKind = "checkbox_action"
+	JobCacheGarbageCollect  JobKind = "cache_garbage_collect"
+	JobSavingsRecompute     JobKind = "savings_recompute"
+	JobPRCostCheck          JobKind = "pr_cost_check"
+)
+
+// Job represents a durable unit of asynchronous work with preserved RequestID trace continuity.
+type Job struct {
+	ID             string          `json:"id"`
+	Kind           JobKind         `json:"kind"`
+	RequestID      string          `json:"request_id"`
+	InstallationID int64           `json:"installation_id"`
+	Payload        json.RawMessage `json:"payload"`
+	State          string          `json:"state"` // available | running | completed | dead
+	Attempt        int             `json:"attempt"`
+	MaxAttempts    int             `json:"max_attempts"`
+	LastError      string          `json:"last_error,omitempty"`
+	RunAt          time.Time       `json:"run_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+// Queue is the durable background task queue port (eliminating Redis via Postgres SKIP LOCKED).
+type Queue interface {
+	Enqueue(ctx context.Context, kind JobKind, installationID int64, payload any, delay time.Duration) (string, error)
+	ClaimNext(ctx context.Context, now time.Time) (*Job, bool, error)
+	Complete(ctx context.Context, jobID string) error
+	Fail(ctx context.Context, jobID string, cause error, customDelay time.Duration) error
+	ReapStuckJobs(ctx context.Context, stuckBefore time.Time) (int, error)
+}
+
+// HandlerFunc executes a claimed background job with the originating RequestID restored in ctx.
+type HandlerFunc func(ctx context.Context, job *Job) error
+
+// WorkerPool polls a Queue concurrently and dispatches jobs to registered typed handlers.
+type WorkerPool struct {
+	q        Queue
+	handlers map[JobKind]HandlerFunc
+	pollIntv time.Duration
+}
+
+// NewWorkerPool builds a multi-goroutine background job processor.
+func NewWorkerPool(q Queue, pollInterval time.Duration) *WorkerPool {
+	if pollInterval <= 0 {
+		pollInterval = 250 * time.Millisecond
+	}
+	return &WorkerPool{
+		q:        q,
+		handlers: make(map[JobKind]HandlerFunc),
+		pollIntv: pollInterval,
+	}
+}
+
+// Register binds a JobKind to its HandlerFunc.
+func (wp *WorkerPool) Register(kind JobKind, fn HandlerFunc) {
+	wp.handlers[kind] = fn
+}
+
+// ProcessOne claims and executes a single available job (returning processed=false if queue is idle).
+func (wp *WorkerPool) ProcessOne(ctx context.Context) (processed bool, err error) {
+	job, ok, cErr := wp.q.ClaimNext(ctx, time.Now().UTC())
+	if cErr != nil || !ok || job == nil {
+		return false, cErr
+	}
+
+	// Restore originating webhook/CLI RequestID across the async queue boundary!
+	jobCtx := obs.WithRequestID(ctx, job.RequestID)
+	if job.InstallationID != 0 {
+		jobCtx = obs.WithInstallationID(jobCtx, job.InstallationID)
+	}
+	jobCtx, span := obs.StartSpan(jobCtx, "queue.WorkerPool.Execute",
+		slog.String("job_id", job.ID),
+		slog.String("job_kind", string(job.Kind)),
+		slog.Int("attempt", job.Attempt),
+	)
+
+	var execErr error
+	defer func() {
+		span.End(&execErr)
+	}()
+
+	h, exists := wp.handlers[job.Kind]
+	if !exists {
+		execErr = apperr.New(apperr.CodeInvalidInput, "queue.WorkerPool.Execute", "unregistered job kind: "+string(job.Kind))
+		_ = wp.q.Fail(jobCtx, job.ID, execErr, 0)
+		return true, execErr
+	}
+
+	execErr = invokeHandlerSafely(jobCtx, h, job)
+	if execErr == nil {
+		_ = wp.q.Complete(jobCtx, job.ID)
+		return true, nil
+	}
+
+	var retryDelay time.Duration
+	if !apperr.CodeOf(execErr).IsRetryable() {
+		// Non-retryable validation errors fast-track to dead state.
+		retryDelay = -1
+	}
+	_ = wp.q.Fail(jobCtx, job.ID, execErr, retryDelay)
+	return true, execErr
+}
+
+// invokeHandlerSafely shields the worker pool from crashing the single-binary server if a job handler panics.
+func invokeHandlerSafely(ctx context.Context, h HandlerFunc, job *Job) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			stack := string(debug.Stack())
+			if len(stack) > 512 {
+				stack = stack[:512]
+			}
+			err = apperr.New(apperr.CodeInternal, "queue.WorkerPool.panicRecovery",
+				fmt.Sprintf("recovered worker panic: %v", rec)).WithMeta("stack_head", stack)
+		}
+	}()
+	return h(ctx, job)
+}
+
+// Run starts `concurrency` worker goroutines until ctx is cancelled.
+func (wp *WorkerPool) Run(ctx context.Context, concurrency int) {
+	if concurrency <= 0 {
+		concurrency = 2
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(wp.pollIntv)
+			defer ticker.Stop()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				processed, _ := wp.ProcessOne(ctx)
+				if processed {
+					continue // Drain immediately without waiting on ticker when work is hot!
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// ============================================================================
+// Adapter 1: MemoryQueue (Thread-Safe In-Memory Queue)
+// ============================================================================
+
+type MemoryQueue struct {
+	mu   sync.Mutex
+	jobs []*Job
+}
+
+func NewMemoryQueue() *MemoryQueue {
+	return &MemoryQueue{}
+}
+
+func (mq *MemoryQueue) Enqueue(ctx context.Context, kind JobKind, installationID int64, payload any, delay time.Duration) (string, error) {
+	ctx, reqID := obs.EnsureRequestID(ctx)
+	_, span := obs.StartSpan(ctx, "queue.MemoryQueue.Enqueue", slog.String("kind", string(kind)))
+	defer span.End(nil)
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeInvalidInput, "queue.Enqueue", "failed marshaling payload", err)
+	}
+	now := time.Now().UTC()
+	id := obs.NewID(obs.PrefixQueueJob)
+	j := &Job{
+		ID:             id,
+		Kind:           kind,
+		RequestID:      reqID,
+		InstallationID: installationID,
+		Payload:        raw,
+		State:          "available",
+		MaxAttempts:    5,
+		RunAt:          now.Add(max(0, delay)),
+		UpdatedAt:      now,
+	}
+	mq.mu.Lock()
+	mq.jobs = append(mq.jobs, j)
+	mq.mu.Unlock()
+	return id, nil
+}
+
+func (mq *MemoryQueue) ClaimNext(_ context.Context, now time.Time) (*Job, bool, error) {
+	mq.mu.Lock()
+	defer mq.mu.Unlock()
+	for _, j := range mq.jobs {
+		if j.State == "available" && !j.RunAt.After(now) {
+			j.State = "running"
+			j.Attempt++
+			j.UpdatedAt = now
+			cp := *j
+			cp.Payload = append(json.RawMessage(nil), j.Payload...)
+			return &cp, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func (mq *MemoryQueue) Complete(_ context.Context, jobID string) error {
+	mq.mu.Lock()
+	defer mq.mu.Unlock()
+	for _, j := range mq.jobs {
+		if j.ID == jobID {
+			j.State = "completed"
+			j.UpdatedAt = time.Now().UTC()
+			return nil
+		}
+	}
+	return nil
+}
+
+func (mq *MemoryQueue) Fail(_ context.Context, jobID string, cause error, customDelay time.Duration) error {
+	mq.mu.Lock()
+	defer mq.mu.Unlock()
+	now := time.Now().UTC()
+	for _, j := range mq.jobs {
+		if j.ID == jobID {
+			if cause != nil {
+				j.LastError = cause.Error()
+			}
+			j.UpdatedAt = now
+			if customDelay < 0 || j.Attempt >= j.MaxAttempts {
+				j.State = "dead"
+				return nil
+			}
+			backoff := customDelay
+			if backoff == 0 {
+				backoff = computeExponentialBackoff(j.Attempt)
+			}
+			j.State = "available"
+			j.RunAt = now.Add(backoff)
+			return nil
+		}
+	}
+	return nil
+}
+
+// ReapStuckJobs recovers orphaned `running` jobs whose worker crashed or hung past `stuckBefore`.
+func (mq *MemoryQueue) ReapStuckJobs(ctx context.Context, stuckBefore time.Time) (int, error) {
+	_, span := obs.StartSpan(ctx, "queue.MemoryQueue.ReapStuckJobs")
+	defer span.End(nil)
+
+	mq.mu.Lock()
+	defer mq.mu.Unlock()
+	reaped := 0
+	now := time.Now().UTC()
+	for _, j := range mq.jobs {
+		if j.State == "running" && j.UpdatedAt.Before(stuckBefore) {
+			j.LastError = "worker lease expired (reaped)"
+			j.UpdatedAt = now
+			if j.Attempt >= j.MaxAttempts {
+				j.State = "dead"
+			} else {
+				j.State = "available"
+				j.RunAt = now
+			}
+			reaped++
+		}
+	}
+	return reaped, nil
+}
+
+// InspectJob returns a snapshot copy of a queued job (helpful for tests & diagnostics).
+func (mq *MemoryQueue) InspectJob(jobID string) (Job, bool) {
+	mq.mu.Lock()
+	defer mq.mu.Unlock()
+	for _, j := range mq.jobs {
+		if j.ID == jobID {
+			cp := *j
+			cp.Payload = append(json.RawMessage(nil), j.Payload...)
+			return cp, true
+		}
+	}
+	return Job{}, false
+}
+
+// ============================================================================
+// Adapter 2: PostgresQueue (`FOR UPDATE SKIP LOCKED` Transactional Queue)
+// ============================================================================
+
+type PostgresQueue struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgresQueue(pool *pgxpool.Pool) *PostgresQueue {
+	return &PostgresQueue{pool: pool}
+}
+
+func (pq *PostgresQueue) Enqueue(ctx context.Context, kind JobKind, installationID int64, payload any, delay time.Duration) (id string, err error) {
+	ctx, reqID := obs.EnsureRequestID(ctx)
+	ctx, span := obs.StartSpan(ctx, "queue.PostgresQueue.Enqueue", slog.String("kind", string(kind)))
+	defer span.End(&err)
+
+	raw, mErr := json.Marshal(payload)
+	if mErr != nil {
+		return "", apperr.Wrap(apperr.CodeInvalidInput, "queue.PostgresQueue.Enqueue", "marshal payload failed", mErr)
+	}
+	id = obs.NewID(obs.PrefixQueueJob)
+	runAt := time.Now().UTC().Add(max(0, delay))
+
+	_, qErr := pq.pool.Exec(ctx, `
+		INSERT INTO job_queue (id, kind, request_id, installation_id, payload_json, state, run_at)
+		VALUES ($1, $2, $3, $4, $5, 'available', $6)
+	`, id, string(kind), reqID, installationID, raw, runAt)
+	if qErr != nil {
+		return "", apperr.Wrap(apperr.CodeInternal, "queue.PostgresQueue.Enqueue", "insert failed", qErr)
+	}
+	return id, nil
+}
+
+func (pq *PostgresQueue) ClaimNext(ctx context.Context, now time.Time) (*Job, bool, error) {
+	var j Job
+	var kindStr string
+	qErr := pq.pool.QueryRow(ctx, `
+		UPDATE job_queue
+		SET state = 'running', attempt = attempt + 1, updated_at = now()
+		WHERE id = (
+			SELECT id FROM job_queue
+			WHERE state = 'available' AND run_at <= $1
+			ORDER BY run_at ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		RETURNING id, kind, request_id, installation_id, payload_json, state, attempt, max_attempts, last_error, run_at
+	`, now).Scan(&j.ID, &kindStr, &j.RequestID, &j.InstallationID, &j.Payload, &j.State, &j.Attempt, &j.MaxAttempts, &j.LastError, &j.RunAt)
+	if qErr != nil {
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, apperr.Wrap(apperr.CodeInternal, "queue.PostgresQueue.ClaimNext", "claim query failed", qErr)
+	}
+	j.Kind = JobKind(kindStr)
+	return &j, true, nil
+}
+
+func (pq *PostgresQueue) Complete(ctx context.Context, jobID string) error {
+	_, err := pq.pool.Exec(ctx, `UPDATE job_queue SET state = 'completed', updated_at = now() WHERE id = $1`, jobID)
+	return err
+}
+
+func (pq *PostgresQueue) Fail(ctx context.Context, jobID string, cause error, customDelay time.Duration) error {
+	errMsg := ""
+	if cause != nil {
+		errMsg = cause.Error()
+	}
+	if customDelay < 0 {
+		_, err := pq.pool.Exec(ctx, `UPDATE job_queue SET state = 'dead', last_error = $2, updated_at = now() WHERE id = $1`, jobID, errMsg)
+		return err
+	}
+	backoff := customDelay
+	if backoff == 0 {
+		backoff = 5 * time.Second
+	}
+	_, err := pq.pool.Exec(ctx, `
+		UPDATE job_queue
+		SET state = CASE WHEN attempt >= max_attempts THEN 'dead' ELSE 'available' END,
+		    last_error = $2,
+		    run_at = now() + ($3 * interval '1 millisecond'),
+		    updated_at = now()
+		WHERE id = $1
+	`, jobID, errMsg, backoff.Milliseconds())
+	return err
+}
+
+// ReapStuckJobs recovers orphaned `running` Postgres jobs whose worker died mid-flight past `stuckBefore`.
+func (pq *PostgresQueue) ReapStuckJobs(ctx context.Context, stuckBefore time.Time) (reaped int, err error) {
+	ctx, span := obs.StartSpan(ctx, "queue.PostgresQueue.ReapStuckJobs")
+	defer span.End(&err)
+
+	tag, qErr := pq.pool.Exec(ctx, `
+		UPDATE job_queue
+		SET state = CASE WHEN attempt >= max_attempts THEN 'dead' ELSE 'available' END,
+		    last_error = 'worker lease expired (reaped)',
+		    run_at = now(),
+		    updated_at = now()
+		WHERE state = 'running' AND updated_at < $1
+	`, stuckBefore)
+	if qErr != nil {
+		return 0, apperr.Wrap(apperr.CodeInternal, "queue.PostgresQueue.ReapStuckJobs", "reap query failed", qErr)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func computeExponentialBackoff(attempt int) time.Duration {
+	if attempt <= 0 {
+		attempt = 1
+	}
+	sec := math.Min(3600, math.Pow(2, float64(attempt)))
+	return time.Duration(sec) * time.Second
+}

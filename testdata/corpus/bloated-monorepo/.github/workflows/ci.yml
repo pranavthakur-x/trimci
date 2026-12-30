@@ -1,0 +1,28 @@
+# Sample Real-World Monorepo Workflow Fixture (Golden Corpus)
+name: Monorepo CI
+on: [push, pull_request] # triggers duplicate builds on every PR push
+
+jobs:
+  lint:
+    runs-on: macos-latest # accidental 10x cost runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22 # Node 22 LTS
+      - run: |
+          npm ci
+          npm run lint
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eslint-report
+          path: eslint.json
+
+  api-docker:
+    runs-on: ubuntu-latest-8-cores
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false

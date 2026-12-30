@@ -1,0 +1,249 @@
+package web
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/trimci/trimci/internal/apperr"
+)
+
+const sessionCookie = "trimci_session"
+
+type sessionUser struct {
+	Login string   `json:"login"`
+	Orgs  []string `json:"orgs"`
+	Exp   int64    `json:"exp"`
+}
+
+func (s *Server) oauthEnabled() bool {
+	return strings.TrimSpace(s.cfg.GitHubClientID) != "" && strings.TrimSpace(s.cfg.GitHubClientSecret) != ""
+}
+
+func (s *Server) sessionSecret() []byte {
+	if secret := strings.TrimSpace(s.cfg.SessionSecret); secret != "" {
+		return []byte(secret)
+	}
+	return []byte("trimci-local-session")
+}
+
+func (s *Server) currentUser(r *http.Request) (sessionUser, bool) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return sessionUser{}, false
+	}
+	parts := strings.Split(c.Value, ".")
+	if len(parts) != 2 {
+		return sessionUser{}, false
+	}
+	mac := hmac.New(sha256.New, s.sessionSecret())
+	_, _ = mac.Write([]byte(parts[0]))
+	if !hmac.Equal([]byte(parts[1]), []byte(hex.EncodeToString(mac.Sum(nil)))) {
+		return sessionUser{}, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return sessionUser{}, false
+	}
+	var user sessionUser
+	if json.Unmarshal(raw, &user) != nil || user.Login == "" || time.Now().Unix() > user.Exp {
+		return sessionUser{}, false
+	}
+	return user, true
+}
+
+func (s *Server) writeSession(w http.ResponseWriter, user sessionUser) {
+	user.Exp = time.Now().Add(7 * 24 * time.Hour).Unix()
+	raw, _ := json.Marshal(user)
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, s.sessionSecret())
+	_, _ = mac.Write([]byte(payload))
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    payload + "." + hex.EncodeToString(mac.Sum(nil)),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   7 * 24 * 3600,
+	})
+}
+
+func (s *Server) requireUser(w http.ResponseWriter, r *http.Request) (sessionUser, bool) {
+	if !s.oauthEnabled() {
+		return sessionUser{}, true
+	}
+	user, ok := s.currentUser(r)
+	if !ok {
+		writeAppError(w, apperr.New(apperr.CodeUnauthorized, "web.requireUser", "sign in with GitHub to continue"))
+		return sessionUser{}, false
+	}
+	return user, true
+}
+
+func (s *Server) canSeeOwner(user sessionUser, fullName string) bool {
+	if !s.oauthEnabled() {
+		return true
+	}
+	owner := fullName
+	if parts := strings.SplitN(fullName, "/", 2); len(parts) == 2 {
+		owner = parts[0]
+	}
+	if strings.EqualFold(owner, user.Login) {
+		return true
+	}
+	for _, org := range user.Orgs {
+		if strings.EqualFold(org, owner) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleAuthGitHub(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthEnabled() {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	stateBytes := make([]byte, 16)
+	_, _ = rand.Read(stateBytes)
+	state := hex.EncodeToString(stateBytes)
+	http.SetCookie(w, &http.Cookie{Name: "trimci_oauth_state", Value: state, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 600})
+	q := url.Values{}
+	q.Set("client_id", s.cfg.GitHubClientID)
+	q.Set("scope", "read:org")
+	q.Set("state", state)
+	http.Redirect(w, r, "https://github.com/login/oauth/authorize?"+q.Encode(), http.StatusFound)
+}
+
+func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthEnabled() {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	stateCookie, err := r.Cookie("trimci_oauth_state")
+	if err != nil || stateCookie.Value == "" || stateCookie.Value != r.URL.Query().Get("state") {
+		writeAppError(w, apperr.New(apperr.CodeUnauthorized, "web.handleAuthCallback", "invalid sign-in state"))
+		return
+	}
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" {
+		writeAppError(w, apperr.New(apperr.CodeUnauthorized, "web.handleAuthCallback", "missing sign-in code"))
+		return
+	}
+	token, err := exchangeGitHubCode(r, s.cfg.GitHubClientID, s.cfg.GitHubClientSecret, code)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	login, orgs, err := fetchGitHubIdentity(r, token)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.writeSession(w, sessionUser{Login: login, Orgs: orgs})
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (s *Server) handleAPISession(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.currentUser(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"oauth_required":     s.oauthEnabled(),
+		"signed_in":          ok,
+		"login":              user.Login,
+		"orgs":               user.Orgs,
+		"billing_configured": strings.TrimSpace(s.cfg.StripeSecretKey) != "" && (strings.TrimSpace(s.cfg.StripePricePro) != "" || strings.TrimSpace(s.cfg.StripePriceTeam) != ""),
+	})
+}
+
+func exchangeGitHubCode(r *http.Request, clientID, clientSecret, code string) (string, error) {
+	form := url.Values{}
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
+	form.Set("code", code)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://github.com/login/oauth/access_token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeUnauthorized, "web.exchangeGitHubCode", "failed building token request", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeUnauthorized, "web.exchangeGitHubCode", "GitHub token exchange failed", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	if json.Unmarshal(raw, &out) != nil || out.AccessToken == "" {
+		return "", apperr.New(apperr.CodeUnauthorized, "web.exchangeGitHubCode", "GitHub did not return an access token")
+	}
+	return out.AccessToken, nil
+}
+
+func fetchGitHubIdentity(r *http.Request, token string) (string, []string, error) {
+	login, err := githubAPIString(r, token, "https://api.github.com/user", "login")
+	if err != nil {
+		return "", nil, err
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "https://api.github.com/user/orgs", nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return login, []string{login}, nil
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var orgs []struct {
+		Login string `json:"login"`
+	}
+	_ = json.Unmarshal(raw, &orgs)
+	out := []string{login}
+	for _, org := range orgs {
+		if org.Login != "" {
+			out = append(out, org.Login)
+		}
+	}
+	return login, out, nil
+}
+
+func githubAPIString(r *http.Request, token, endpoint, field string) (string, error) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeUnauthorized, "web.githubAPIString", "GitHub user lookup failed", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		return "", apperr.New(apperr.CodeUnauthorized, "web.githubAPIString", "GitHub user lookup failed")
+	}
+	login, _ := obj[field].(string)
+	if login == "" {
+		return "", apperr.New(apperr.CodeUnauthorized, "web.githubAPIString", "GitHub user login missing")
+	}
+	return login, nil
+}
