@@ -166,11 +166,18 @@ func main() {
 		return orch.HandleWorkflowCostCheck(ctx, p.RepoID, p.PRNumber, p.BaseRef, p.HeadRef)
 	})
 
+	appCfgPath := strings.TrimSpace(os.Getenv("TRIMCI_APP_CONFIG_PATH"))
+	if appCfgPath == "" {
+		appCfgPath = ".trimci-app.json"
+	}
+
 	webSrv, wErr := web.NewServer(web.ServerConfig{
 		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		StripeWebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
 		GitHubClientID:      os.Getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret:  os.Getenv("GITHUB_CLIENT_SECRET"),
+		GitHubAppSlug:       os.Getenv("GITHUB_APP_SLUG"),
+		AppConfigPath:       appCfgPath,
 		SessionSecret:       os.Getenv("SESSION_SECRET"),
 		StripeSecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
 		StripePricePro:      os.Getenv("STRIPE_PRICE_PRO"),
@@ -191,6 +198,9 @@ func main() {
 	}
 	if dbURL == "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("TRIMCI_EMPTY_START")), "true") {
 		_ = webSrv.SeedDemoWorkspace(bootCtx)
+	}
+	if dbURL == "" {
+		webSrv.RestoreSelectedRepositories(bootCtx)
 	}
 
 	httpServer := &http.Server{

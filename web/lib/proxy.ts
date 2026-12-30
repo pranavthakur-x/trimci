@@ -2,8 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 
 const API = process.env.TRIMCI_API_URL || "http://127.0.0.1:8080";
 
-export async function proxyToAPI(req: NextRequest, destPath: string) {
-  if (!["GET", "HEAD"].includes(req.method)) {
+export async function proxyToAPI(
+  req: NextRequest,
+  destPath: string,
+  opts?: { skipBrowserOriginCheck?: boolean },
+) {
+  if (!opts?.skipBrowserOriginCheck && !["GET", "HEAD"].includes(req.method)) {
     const origin = req.headers.get("origin");
     const site = req.headers.get("sec-fetch-site");
     if (
@@ -19,6 +23,24 @@ export async function proxyToAPI(req: NextRequest, destPath: string) {
   if (cookie) headers.set("cookie", cookie);
   const contentType = req.headers.get("content-type");
   if (contentType) headers.set("content-type", contentType);
+
+  // Forward original browser host & scheme so OAuth / GitHub App redirects resolve accurately.
+  const host = req.headers.get("x-forwarded-host") || req.headers.get("host");
+  if (host) headers.set("x-forwarded-host", host);
+  const proto = req.headers.get("x-forwarded-proto") || req.nextUrl.protocol.replace(":", "");
+  if (proto) headers.set("x-forwarded-proto", proto);
+
+  // Preserve webhook signature headers when proxying external GitHub / Stripe deliveries.
+  for (const whHeader of [
+    "x-hub-signature-256",
+    "x-github-delivery",
+    "x-github-event",
+    "stripe-signature",
+  ]) {
+    const val = req.headers.get(whHeader);
+    if (val) headers.set(whHeader, val);
+  }
+
   headers.set("origin", API);
   headers.set("sec-fetch-site", "same-origin");
 

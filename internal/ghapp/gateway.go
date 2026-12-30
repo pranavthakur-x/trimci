@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
@@ -61,8 +62,29 @@ type LiveGatewayConfig struct {
 	RateLimiter   *ratelimit.Tracker
 }
 
+// AppInstallationInfo summarizes an active GitHub App installation.
+type AppInstallationInfo struct {
+	ID           int64  `json:"id"`
+	AccountID    int64  `json:"account_id"`
+	AccountLogin string `json:"account_login"`
+	AccountType  string `json:"account_type"`
+	AvatarURL    string `json:"avatar_url,omitempty"`
+}
+
+// RemoteRepositoryInfo summarizes a repository accessible via a GitHub App installation.
+type RemoteRepositoryInfo struct {
+	ID             int64  `json:"id"`
+	InstallationID int64  `json:"installation_id"`
+	FullName       string `json:"full_name"`
+	Owner          string `json:"owner"`
+	Name           string `json:"name"`
+	DefaultBranch  string `json:"default_branch"`
+	IsPrivate      bool   `json:"is_private"`
+}
+
 // LiveGitHubGateway implements GitHubGateway using `google/go-github/v88`, `ghinstallation/v2`, and signed GraphQL commits.
 type LiveGitHubGateway struct {
+	mu            sync.RWMutex
 	cfg           LiveGatewayConfig
 	logHTTPClient *http.Client
 }
@@ -84,24 +106,186 @@ func NewLiveGitHubGateway(cfg LiveGatewayConfig) *LiveGitHubGateway {
 	return &LiveGitHubGateway{cfg: cfg, logHTTPClient: logHC}
 }
 
-func (g *LiveGitHubGateway) clientFor(installationID int64) (*github.Client, *http.Client, error) {
+// ConfigureApp hot-loads GitHub App credentials without requiring a server restart.
+func (g *LiveGitHubGateway) ConfigureApp(appID int64, privateKeyPEM []byte) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if appID > 0 && len(privateKeyPEM) > 0 {
+		g.cfg.AppID = appID
+		cp := make([]byte, len(privateKeyPEM))
+		copy(cp, privateKeyPEM)
+		g.cfg.PrivateKeyPEM = cp
+	}
+}
+
+// AppConfigured reports whether GitHub App JWT/Installation credentials are loaded.
+func (g *LiveGitHubGateway) AppConfigured() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.cfg.AppID > 0 && len(g.cfg.PrivateKeyPEM) > 0
+}
+
+// WithPersonalToken returns a shallow clone overriding PersonalToken for user-OAuth-backed calls.
+func (g *LiveGitHubGateway) WithPersonalToken(token string) *LiveGitHubGateway {
+	g.mu.RLock()
+	cfg := g.cfg
+	g.mu.RUnlock()
+	cfg.PersonalToken = strings.TrimSpace(token)
+	return NewLiveGitHubGateway(cfg)
+}
+
+func (g *LiveGitHubGateway) snapshotConfig() LiveGatewayConfig {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.cfg
+}
+
+func (g *LiveGitHubGateway) appClient() (*github.Client, error) {
+	cfg := g.snapshotConfig()
+	if cfg.AppID <= 0 || len(cfg.PrivateKeyPEM) == 0 {
+		return nil, apperr.New(apperr.CodeUnauthorized, "ghapp.appClient", "GitHub App credentials are not configured")
+	}
 	baseTransport := http.DefaultTransport
-	if g.cfg.HTTPClient != nil && g.cfg.HTTPClient.Transport != nil {
-		baseTransport = g.cfg.HTTPClient.Transport
+	if cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil {
+		baseTransport = cfg.HTTPClient.Transport
+	}
+	atr, err := ghinstallation.NewAppsTransport(baseTransport, cfg.AppID, cfg.PrivateKeyPEM)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeUnauthorized, "ghapp.appClient", "failed creating GitHub App JWT transport", err)
+	}
+	if cfg.BaseAPIURL != "" {
+		atr.BaseURL = strings.TrimRight(cfg.BaseAPIURL, "/")
+	}
+	hc := &http.Client{Transport: atr, Timeout: 20 * time.Second}
+	opts := []github.ClientOptionsFunc{
+		github.WithHTTPClient(hc),
+		github.WithUserAgent("TrimCI-Autopilot/1.0"),
+	}
+	if cfg.BaseAPIURL != "" {
+		opts = append(opts, github.WithEnterpriseURLs(cfg.BaseAPIURL, cfg.BaseAPIURL))
+	}
+	gh, err := github.NewClient(opts...)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeInvalidInput, "ghapp.appClient", "failed constructing GitHub App client", err)
+	}
+	return gh, nil
+}
+
+// FetchAppSlug queries `GET /app` using the App JWT to discover the GitHub App slug and HTML URL.
+func (g *LiveGitHubGateway) FetchAppSlug(ctx context.Context) (slug, htmlURL string, err error) {
+	gh, err := g.appClient()
+	if err != nil {
+		return "", "", err
+	}
+	app, _, gErr := gh.Apps.Get(ctx, "")
+	if gErr != nil || app == nil {
+		return "", "", apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchAppSlug", "failed reading GitHub App metadata", gErr)
+	}
+	return app.GetSlug(), app.GetHTMLURL(), nil
+}
+
+// ListAppInstallations lists active installations of this GitHub App via App JWT (`GET /app/installations`).
+func (g *LiveGitHubGateway) ListAppInstallations(ctx context.Context) ([]AppInstallationInfo, error) {
+	gh, err := g.appClient()
+	if err != nil {
+		return nil, err
+	}
+	var out []AppInstallationInfo
+	for page := 1; page <= 3; page++ {
+		insts, resp, lErr := gh.Apps.ListInstallations(ctx, &github.ListOptions{PerPage: 100, Page: page})
+		if lErr != nil {
+			return nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.ListAppInstallations", "failed listing GitHub App installations", lErr)
+		}
+		for _, inst := range insts {
+			if inst == nil || inst.SuspendedAt != nil {
+				continue
+			}
+			var accID int64
+			var accLogin, accType, avatar string
+			if acc := inst.GetAccount(); acc != nil {
+				accID = acc.GetID()
+				accLogin = acc.GetLogin()
+				accType = acc.GetType()
+				avatar = acc.GetAvatarURL()
+			}
+			if inst.GetID() > 0 && accLogin != "" {
+				out = append(out, AppInstallationInfo{
+					ID:           inst.GetID(),
+					AccountID:    accID,
+					AccountLogin: accLogin,
+					AccountType:  accType,
+					AvatarURL:    avatar,
+				})
+			}
+		}
+		if resp == nil || resp.NextPage == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// ListInstallationRepositories lists repositories granted to a specific installation (`GET /installation/repositories`).
+func (g *LiveGitHubGateway) ListInstallationRepositories(ctx context.Context, installationID int64) ([]RemoteRepositoryInfo, error) {
+	if installationID <= 0 {
+		return nil, apperr.New(apperr.CodeInvalidInput, "ghapp.ListInstallationRepositories", "invalid installation ID")
+	}
+	gh, _, err := g.clientFor(installationID)
+	if err != nil {
+		return nil, err
+	}
+	var out []RemoteRepositoryInfo
+	for page := 1; page <= 3; page++ {
+		res, resp, lErr := gh.Apps.ListRepos(ctx, &github.ListOptions{PerPage: 100, Page: page})
+		g.recordRate(installationID, resp)
+		if lErr != nil || res == nil {
+			return nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.ListInstallationRepositories", "failed listing installation repositories", lErr)
+		}
+		for _, r := range res.Repositories {
+			if r == nil || r.GetFullName() == "" {
+				continue
+			}
+			owner, name, _ := strings.Cut(r.GetFullName(), "/")
+			branch := r.GetDefaultBranch()
+			if branch == "" {
+				branch = "main"
+			}
+			out = append(out, RemoteRepositoryInfo{
+				ID:             r.GetID(),
+				InstallationID: installationID,
+				FullName:       r.GetFullName(),
+				Owner:          owner,
+				Name:           name,
+				DefaultBranch:  branch,
+				IsPrivate:      r.GetPrivate(),
+			})
+		}
+		if resp == nil || resp.NextPage == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (g *LiveGitHubGateway) clientFor(installationID int64) (*github.Client, *http.Client, error) {
+	cfg := g.snapshotConfig()
+	baseTransport := http.DefaultTransport
+	if cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil {
+		baseTransport = cfg.HTTPClient.Transport
 	}
 
 	var hc *http.Client
-	if g.cfg.AppID > 0 && len(g.cfg.PrivateKeyPEM) > 0 && installationID > 0 {
-		itr, err := ghinstallation.New(baseTransport, g.cfg.AppID, installationID, g.cfg.PrivateKeyPEM)
+	if cfg.AppID > 0 && len(cfg.PrivateKeyPEM) > 0 && installationID > 0 {
+		itr, err := ghinstallation.New(baseTransport, cfg.AppID, installationID, cfg.PrivateKeyPEM)
 		if err != nil {
 			return nil, nil, apperr.Wrap(apperr.CodeUnauthorized, "ghapp.clientFor", "failed creating GitHub App installation transport", err)
 		}
-		if g.cfg.BaseAPIURL != "" {
-			itr.BaseURL = strings.TrimRight(g.cfg.BaseAPIURL, "/")
+		if cfg.BaseAPIURL != "" {
+			itr.BaseURL = strings.TrimRight(cfg.BaseAPIURL, "/")
 		}
 		hc = &http.Client{Transport: itr, Timeout: 25 * time.Second}
 	} else {
-		hc = &http.Client{Transport: &tokenTransport{base: baseTransport, token: g.cfg.PersonalToken}, Timeout: 25 * time.Second}
+		hc = &http.Client{Transport: &tokenTransport{base: baseTransport, token: cfg.PersonalToken}, Timeout: 25 * time.Second}
 	}
 
 	opts := []github.ClientOptionsFunc{
@@ -109,8 +293,8 @@ func (g *LiveGitHubGateway) clientFor(installationID int64) (*github.Client, *ht
 		github.WithMaxSecondaryRateLimitRetryAfterDuration(30 * time.Second),
 		github.WithUserAgent("TrimCI-Autopilot/1.0"),
 	}
-	if g.cfg.BaseAPIURL != "" {
-		opts = append(opts, github.WithEnterpriseURLs(g.cfg.BaseAPIURL, g.cfg.BaseAPIURL))
+	if cfg.BaseAPIURL != "" {
+		opts = append(opts, github.WithEnterpriseURLs(cfg.BaseAPIURL, cfg.BaseAPIURL))
 	}
 	gh, err := github.NewClient(opts...)
 	if err != nil {
@@ -120,10 +304,11 @@ func (g *LiveGitHubGateway) clientFor(installationID int64) (*github.Client, *ht
 }
 
 func (g *LiveGitHubGateway) recordRate(installationID int64, resp *github.Response) {
-	if resp == nil || g.cfg.RateLimiter == nil {
+	cfg := g.snapshotConfig()
+	if resp == nil || cfg.RateLimiter == nil {
 		return
 	}
-	g.cfg.RateLimiter.UpdateFromGitHubHeaders(installationID, resp.Rate.Remaining, resp.Rate.Reset.Time)
+	cfg.RateLimiter.UpdateFromGitHubHeaders(installationID, resp.Rate.Remaining, resp.Rate.Reset.Time)
 }
 
 // FetchRepositorySnapshot inspects repository metadata, root lockfiles, `.trimci.yml`, `.github/workflows/*`,
@@ -171,10 +356,42 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 	// Single Git Tree call inspects root lockfiles, .yarn/cache Zero-Installs, .trimci.yml, and .github/workflows/*.yml!
 	tree, tResp, tErr := gh.Git.GetTree(ctx, owner, repoName, defaultBranch, true)
 	g.recordRate(installationID, tResp)
-	if tErr != nil || tree == nil || tree.GetTruncated() {
+	if tErr != nil && tResp != nil && tResp.StatusCode == http.StatusConflict {
+		// Newly initialized empty Git repository (0 commits) — onboard cleanly with 0 workflows.
+		return repo, nil, nil
+	}
+	if tErr != nil || tree == nil {
 		return domain.Repository{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchRepositorySnapshot", "Could not read the complete workflow tree.", tErr)
 	}
-	if tree != nil {
+	if tree.GetTruncated() {
+		// Large monorepo (>100k tree entries): list .github/workflows directly.
+		_, dirItems, dirResp, dirErr := gh.Repositories.GetContents(ctx, owner, repoName, ".github/workflows", &github.RepositoryContentGetOptions{Ref: defaultBranch})
+		g.recordRate(installationID, dirResp)
+		if dirErr != nil && (dirResp == nil || dirResp.StatusCode != http.StatusNotFound) {
+			return domain.Repository{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchRepositorySnapshot", "Could not read the complete workflow tree.", dirErr)
+		}
+		for _, item := range dirItems {
+			if item == nil || item.GetType() != "file" {
+				continue
+			}
+			wfPath := item.GetPath()
+			if !strings.HasSuffix(wfPath, ".yml") && !strings.HasSuffix(wfPath, ".yaml") {
+				continue
+			}
+			rawYAML, sha, fErr := fetchRawRepoFile(ctx, gh, owner, repoName, wfPath, defaultBranch)
+			if fErr != nil {
+				return domain.Repository{}, nil, fErr
+			}
+			workflows = append(workflows, domain.WorkflowFile{
+				ID:           obs.NewID("wf"),
+				RepoID:       repo.ID,
+				Path:         wfPath,
+				ContentSHA:   sha,
+				RawYAML:      rawYAML,
+				LastSyncedAt: time.Now().UTC(),
+			})
+		}
+	} else {
 		var workflowPaths []string
 		configFile := ""
 		for _, entry := range tree.Entries {
@@ -397,6 +614,7 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 		maxRuns = 100
 	}
 
+	cfg := g.snapshotConfig()
 	gh, _, cErr := g.clientFor(installationID)
 	if cErr != nil {
 		return nil, nil, nil, domain.CacheSnapshot{}, nil, cErr
@@ -409,59 +627,66 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 	})
 	g.recordRate(installationID, resp)
 	if rErr != nil {
+		if resp != nil && (resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusNotFound) {
+			return nil, nil, nil, domain.CacheSnapshot{RepoID: repo.ID, CapturedAt: time.Now().UTC()}, nil, nil
+		}
 		return nil, nil, nil, domain.CacheSnapshot{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchRecentTelemetry", "failed listing workflow runs", rErr)
 	}
 
 	sampledLogs := 0
 	const maxStratifiedLogs = 6
 
-	for _, wr := range wfRuns.WorkflowRuns {
-		if wr == nil || IsTrimCIBotBranch(wr.GetHeadBranch()) {
-			continue
-		}
-		dRun := runFromGitHub(repo, wr)
-		runs = append(runs, dRun)
-
-		// Check adaptive rate-limit reserve before fetching per-run jobs.
-		if ok, _ := g.cfg.RateLimiter.AllowBackgroundWork(installationID, time.Now().UTC()); !ok {
-			continue
-		}
-
-		ghJobs, jResp, jErr := gh.Actions.ListWorkflowJobs(ctx, owner, repoName, dRun.ID, &github.ListWorkflowJobsOptions{
-			Filter:      "latest",
-			ListOptions: github.ListOptions{PerPage: 100},
-		})
-		g.recordRate(installationID, jResp)
-		if jErr != nil || ghJobs == nil || int(ghJobs.GetTotalCount()) > len(ghJobs.Jobs) {
-			continue
-		}
-
-		for _, gj := range ghJobs.Jobs {
-			if gj == nil {
+	if wfRuns != nil {
+		for _, wr := range wfRuns.WorkflowRuns {
+			if wr == nil || IsTrimCIBotBranch(wr.GetHeadBranch()) {
 				continue
 			}
-			dJob, hasCacheStep := jobFromGitHub(ctx, repo, dRun, gj)
+			dRun := runFromGitHub(repo, wr)
+			runs = append(runs, dRun)
 
-			// Stratified zero-disk log sampling for cache hit/miss & Tier-2 probe extraction!
-			if hasCacheStep && !dRun.IsForkPR && sampledLogs < maxStratifiedLogs {
-				sampledLogs++
-				if logURL, lResp, lErr := gh.Actions.GetWorkflowJobLogs(ctx, owner, repoName, dJob.ID, 2); lErr == nil && logURL != nil {
-					g.recordRate(installationID, lResp)
-					if parsedLog, ok := streamAndParseSignedLogURL(ctx, g.logHTTPClient, logURL.String(), logparser.LogContext{
-						RepoID:     repo.ID,
-						WorkflowID: dRun.WorkflowID,
-						JobID:      dJob.ID,
-						JobName:    dJob.Name,
-					}); ok {
-						cacheEvents = append(cacheEvents, parsedLog.CacheEvents...)
-						if parsedLog.Probe != nil {
-							dJob.Probe = parsedLog.Probe
-						}
-					}
+			// Check adaptive rate-limit reserve before fetching per-run jobs.
+			if cfg.RateLimiter != nil {
+				if ok, _ := cfg.RateLimiter.AllowBackgroundWork(installationID, time.Now().UTC()); !ok {
+					continue
 				}
 			}
 
-			jobs = append(jobs, dJob)
+			ghJobs, jResp, jErr := gh.Actions.ListWorkflowJobs(ctx, owner, repoName, dRun.ID, &github.ListWorkflowJobsOptions{
+				Filter:      "latest",
+				ListOptions: github.ListOptions{PerPage: 100},
+			})
+			g.recordRate(installationID, jResp)
+			if jErr != nil || ghJobs == nil || int(ghJobs.GetTotalCount()) > len(ghJobs.Jobs) {
+				continue
+			}
+
+			for _, gj := range ghJobs.Jobs {
+				if gj == nil {
+					continue
+				}
+				dJob, hasCacheStep := jobFromGitHub(ctx, repo, dRun, gj)
+
+				// Stratified zero-disk log sampling for cache hit/miss & Tier-2 probe extraction!
+				if hasCacheStep && !dRun.IsForkPR && sampledLogs < maxStratifiedLogs {
+					sampledLogs++
+					if logURL, lResp, lErr := gh.Actions.GetWorkflowJobLogs(ctx, owner, repoName, dJob.ID, 2); lErr == nil && logURL != nil {
+						g.recordRate(installationID, lResp)
+						if parsedLog, ok := streamAndParseSignedLogURL(ctx, g.logHTTPClient, logURL.String(), logparser.LogContext{
+							RepoID:     repo.ID,
+							WorkflowID: dRun.WorkflowID,
+							JobID:      dJob.ID,
+							JobName:    dJob.Name,
+						}); ok {
+							cacheEvents = append(cacheEvents, parsedLog.CacheEvents...)
+							if parsedLog.Probe != nil {
+								dJob.Probe = parsedLog.Probe
+							}
+						}
+					}
+				}
+
+				jobs = append(jobs, dJob)
+			}
 		}
 	}
 
@@ -829,7 +1054,7 @@ func (g *LiveGitHubGateway) execGraphQL(ctx context.Context, hc *http.Client, qu
 	if err != nil {
 		return apperr.Wrap(apperr.CodeInternal, "ghapp.execGraphQL", "failed marshaling graphql request", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.cfg.GraphQLURL, io.NopCloser(bytes.NewReader(payload)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.snapshotConfig().GraphQLURL, io.NopCloser(bytes.NewReader(payload)))
 	if err != nil {
 		return apperr.Wrap(apperr.CodeInternal, "ghapp.execGraphQL", "failed creating graphql request", err)
 	}

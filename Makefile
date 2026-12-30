@@ -33,4 +33,4 @@ dev: build
 	cd web && npm run dev
 
 clean:
-	rm -rf bin web/.next
+	rm -rf bin web/.next web/.next-dev

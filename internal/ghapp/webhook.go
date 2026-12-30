@@ -60,5 +60,14 @@ func IsTrimCIBotBranch(branch string) bool {
 // IsTrimCIBotActor reports whether a GitHub event actor is TrimCI's own bot identity.
 func IsTrimCIBotActor(login string) bool {
 	low := strings.ToLower(strings.TrimSpace(login))
-	return low == "trimci[bot]" || low == "app/trimci"
+	if low == "trimci[bot]" || low == "app/trimci" {
+		return true
+	}
+	if strings.HasPrefix(low, "trimci-") && strings.HasSuffix(low, "[bot]") {
+		return true
+	}
+	if strings.HasPrefix(low, "app/trimci-") {
+		return true
+	}
+	return false
 }

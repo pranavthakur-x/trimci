@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/trimci/trimci/internal/analyzer"
@@ -32,6 +33,10 @@ type ServerConfig struct {
 	StripeWebhookSecret string
 	GitHubClientID      string
 	GitHubClientSecret  string
+	GitHubAppSlug       string
+	AppConfigPath       string
+	GitHubAPIBaseURL    string
+	GitHubWebBaseURL    string
 	SessionSecret       string
 	StripeSecretKey     string
 	StripePricePro      string
@@ -57,6 +62,12 @@ type Server struct {
 	ipLimiter     *guard.IPRateLimiter
 	aiLimiter     *guard.IPRateLimiter
 	fallbackStore store.Store
+
+	authMu    sync.RWMutex
+	authState dynamicAuthConfig
+
+	tokenMu    sync.RWMutex
+	userTokens map[string]storedUserToken
 }
 
 // NewServer constructs and wires all routes and Stripe-grade canonical logging middlewares.
@@ -90,7 +101,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ipLimiter:     guard.NewIPRateLimiter(rate, burst, 10_000),
 		aiLimiter:     guard.NewIPRateLimiter(1.0/12, 5, 10000),
 		fallbackStore: store.NewMemoryStore(),
+		authState: dynamicAuthConfig{
+			clientID:      strings.TrimSpace(cfg.GitHubClientID),
+			clientSecret:  strings.TrimSpace(cfg.GitHubClientSecret),
+			webhookSecret: strings.TrimSpace(cfg.GitHubWebhookSecret),
+			sessionSecret: strings.TrimSpace(cfg.SessionSecret),
+			appSlug:       strings.TrimSpace(cfg.GitHubAppSlug),
+		},
+		userTokens: make(map[string]storedUserToken),
 	}
+	s.loadPersistedGitHubAppConfig()
 	s.registerRoutes()
 	return s, nil
 }
@@ -120,9 +140,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/analyze-yaml", s.handleAPIAnalyzeYAML)
 	s.mux.HandleFunc("GET /auth/github", s.handleAuthGitHub)
 	s.mux.HandleFunc("GET /auth/github/callback", s.handleAuthCallback)
+	s.mux.HandleFunc("GET /auth/github/manifest-callback", s.handleAuthManifestCallback)
+	s.mux.HandleFunc("GET /auth/github/install", s.handleAuthGitHubInstall)
+	s.mux.HandleFunc("GET /auth/github/setup", s.handleAuthGitHubSetup)
 	s.mux.HandleFunc("POST /auth/dev-login", s.handleAuthDevLogin)
 	s.mux.HandleFunc("GET /auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("GET /api/v1/session", s.handleAPISession)
+	s.mux.HandleFunc("POST /api/v1/github/manifest", s.handleAPIGitHubManifest)
+	s.mux.HandleFunc("GET /api/v1/github/repositories", s.handleAPIGitHubRepositories)
+	s.mux.HandleFunc("POST /api/v1/github/repositories/selection", s.handleAPIGitHubRepositorySelection)
 	s.mux.HandleFunc("POST /api/v1/billing/checkout", s.handleBillingCheckout)
 	s.mux.HandleFunc("POST /api/v1/findings/explain", s.handleAPIExplain)
 	s.mux.HandleFunc("POST /api/v1/chat", s.handleAPIChat)
@@ -304,7 +330,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleGitHubWebhook", "failed reading body"))
 		return
 	}
-	if sErr := ghapp.VerifyWebhookSignature([]byte(s.cfg.GitHubWebhookSecret), r.Header.Get("X-Hub-Signature-256"), rawBody); sErr != nil {
+	if sErr := ghapp.VerifyWebhookSignature([]byte(s.webhookSecret()), r.Header.Get("X-Hub-Signature-256"), rawBody); sErr != nil {
 		writeAppError(w, sErr)
 		return
 	}

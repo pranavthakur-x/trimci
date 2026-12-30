@@ -20,7 +20,6 @@ import (
 	"github.com/trimci/trimci/internal/ledger"
 	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/probe"
-	"github.com/trimci/trimci/internal/ratelimit"
 	"github.com/trimci/trimci/internal/store"
 )
 
@@ -788,13 +787,29 @@ func (s *Server) handleAPIAuditGitHub(w http.ResponseWriter, r *http.Request) {
 	scanCtx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
 	defer cancel()
 
-	// Interactive scans share the smaller unauthenticated GitHub quota.
-	gw := ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{
-		RateLimiter:   ratelimit.NewTracker(8),
-		PersonalToken: strings.TrimSpace(req.Token),
-	})
+	userToken := strings.TrimSpace(req.Token)
+	if userToken == "" {
+		userToken = s.userTokenForSession(user)
+	}
+	instID := s.resolveInstallationForOwner(scanCtx, parts[0], userToken)
+	if !s.billingConfigured() {
+		st := s.activeStore()
+		if _, gErr := st.GetOrganizationByLogin(scanCtx, parts[0]); gErr != nil {
+			_ = st.UpsertOrganization(scanCtx, domain.Organization{
+				GitHubOrgID:      stripeOrgID(parts[0]),
+				Login:            parts[0],
+				Plan:             domain.PlanTeam,
+				DefaultObjective: domain.ObjectiveCostFirst,
+				CreatedAt:        time.Now().UTC(),
+			})
+		} else {
+			_ = st.UpdateOrganizationPlan(scanCtx, "", parts[0], domain.PlanTeam)
+		}
+	}
+
+	gw := s.gatewayForRepoSync(instID, userToken)
 	orch := ghapp.NewOrchestrator(s.activeStore(), gw, s.cfg.Analyzer, s.cfg.Patcher, nil)
-	if _, sErr := orch.SyncAndAuditRepository(scanCtx, 0, parts[0], parts[1], true); sErr != nil {
+	if _, sErr := orch.SyncAndAuditRepository(scanCtx, instID, parts[0], parts[1], true); sErr != nil {
 		writeAppError(w, sErr)
 		return
 	}

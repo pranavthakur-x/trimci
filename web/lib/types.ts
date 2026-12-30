@@ -2,10 +2,12 @@ export type FindingStatus = "open" | "pr_created" | "snoozed" | "resolved" | "ig
 
 export type Repository = {
   id: number;
+  installation_id?: number;
   full_name: string;
   default_branch: string;
   is_private: boolean;
   is_enabled: boolean;
+  backfill_status?: string;
 };
 
 export type UsageDay = { date: string; job_count: number; minutes: number; cost: number };
@@ -76,12 +78,53 @@ export type Dashboard = {
 
 export type Session = {
   oauth_required: boolean;
+  github_app_configured?: boolean;
+  github_app_slug?: string;
+  github_install_url?: string;
+  manifest_flow_enabled?: boolean;
   dev_login_enabled?: boolean;
   signed_in: boolean;
   login: string;
+  avatar_url?: string;
   orgs: string[] | null;
   billing_configured: boolean;
   ai_configured: boolean;
+};
+
+export type GitHubInstallation = {
+  id: number;
+  account_id: number;
+  account_login: string;
+  account_type: string;
+  avatar_url?: string;
+};
+
+export type GitHubSelectableRepo = {
+  id: number;
+  installation_id: number;
+  full_name: string;
+  owner: string;
+  name: string;
+  default_branch: string;
+  is_private: boolean;
+  checked: boolean;
+  backfill_status?: string;
+};
+
+export type GitHubReposResponse = {
+  connected: boolean;
+  app_configured: boolean;
+  app_slug: string;
+  install_url: string;
+  installations: GitHubInstallation[];
+  repositories: GitHubSelectableRepo[];
+};
+
+export type GitHubManifestResponse = {
+  already_configured: boolean;
+  redirect_url?: string;
+  action_url?: string;
+  manifest?: string;
 };
 
 export type Scenario = { monthly_runs: number; minutes_per_job: number; public: boolean };

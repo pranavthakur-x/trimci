@@ -135,10 +135,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             })}
           </div>
           <div className="side-group">
-            <div className="side-label">Repositories</div>
+            <div className="side-label-row">
+              <div className="side-label">Repositories</div>
+              <Link className="side-manage-link" href="/app?select_repos=1" title="Choose repositories">
+                {session.oauth_required && session.signed_in ? "Select" : "Connect"}
+              </Link>
+            </div>
             {!repos.length && (
-              <Link className="side-link" href="/app?add=1">
-                + Scan a repository
+              <Link className="side-link" href="/app?select_repos=1">
+                + {session.oauth_required && session.signed_in ? "Select repositories" : "Connect GitHub"}
               </Link>
             )}
             <div className="side-repos">
@@ -146,6 +151,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 const { owner, name } = splitRepo(rv.repository.full_name);
                 const href = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
                 const open = dashboard ? openIssueCount(dashboard, rv.repository.id) : 0;
+                const isScanning = rv.repository.backfill_status === "scanning";
                 const isActive = pathname === href || pathname.startsWith(href + "/");
                 return (
                   <Link
@@ -168,7 +174,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         <span className="side-repo-name">{name}</span>
                         <span className="side-repo-owner">
                           {owner}
-                          {rv.is_sample ? " · Sample" : ""}
+                          {rv.is_sample ? " · Sample" : isScanning ? " · Scanning…" : ""}
                         </span>
                       </span>
                     </span>

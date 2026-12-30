@@ -29,7 +29,8 @@ const WorkspaceContext = createContext<WorkspaceState | null>(null);
 
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const path = usePathname();
-  const needsDashboard = path !== "/";
+  const isMarketingOrAuth = path === "/" || path === "/login" || path === "/register";
+  const needsDashboard = !isMarketingOrAuth;
   const [session, setSession] = useState<Session>(emptySession);
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [loading, setLoading] = useState(true);
@@ -75,9 +76,27 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     void refresh();
   }, [refresh]);
 
+  const hasScanningRepo = Boolean(
+    needsDashboard &&
+      dashboard?.repositories?.some((rv) => !rv.is_sample && rv.repository.backfill_status === "scanning"),
+  );
+
+  useEffect(() => {
+    if (!hasScanningRepo) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const dash = await api<Dashboard>("/api/v1/dashboard");
+        setDashboard(dash);
+      } catch {
+        // Ignore transient background poll errors
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasScanningRepo]);
+
   const value = useMemo(
     () => ({ session, dashboard, loading, error, toast, refresh, setDashboard, showToast }),
-    [session, dashboard, loading, error, toast, refresh, showToast],
+    [session, dashboard, loading, error, toast, refresh, setDashboard, showToast],
   );
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;

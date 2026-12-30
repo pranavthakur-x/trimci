@@ -150,8 +150,8 @@ export function LandingPage() {
             <Link className="site-btn sun" href="/audit">
               Review a workflow <ArrowRight size={18} />
             </Link>
-            <Link className="site-btn cloud" href="/app?add=1">
-              <GitHubMark size={18} /> Scan a repository
+            <Link className="site-btn cloud" href={session.signed_in ? "/app?select_repos=1" : "/register"}>
+              <GitHubMark size={18} /> Connect GitHub
             </Link>
           </div>
         </div>
@@ -194,7 +194,7 @@ export function LandingPage() {
                   <strong>{plan.limits}</strong>
                   <p>{plan.detail}</p>
                   <Link
-                    href={signIn && plan.price ? "/auth/github" : plan.href}
+                    href={signIn && plan.price ? "/login" : plan.href}
                     prefetch={false}
                     className={plan.price === 99 ? "site-btn ink" : "site-btn cloud"}
                   >

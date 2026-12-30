@@ -1,10 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
-  ArrowRight,
   ArrowUpRight,
   ChevronRight,
   CircleCheck,
@@ -12,14 +11,14 @@ import {
   FileSearch,
   FolderGit2,
   GitPullRequest,
-  Plus,
+  Loader2,
+  SlidersHorizontal,
   TrendingDown,
-  X,
 } from "lucide-react";
 import { GitHubMark } from "@/components/Brand";
+import { RepoSelector } from "@/components/RepoSelector";
 import { UsageChart } from "@/components/UsageChart";
 import { useWorkspace } from "@/components/WorkspaceProvider";
-import { api } from "@/lib/api";
 import {
   confirmedSavings,
   displayTitle,
@@ -30,7 +29,7 @@ import {
   splitRepo,
   workflowFile,
 } from "@/lib/format";
-import type { Dashboard } from "@/lib/types";
+import { startGitHubConnect } from "@/lib/github-connect";
 
 export default function OverviewPage() {
   return (
@@ -43,64 +42,14 @@ export default function OverviewPage() {
 function Overview() {
   const router = useRouter();
   const params = useSearchParams();
-  const { session, dashboard, loading, error, refresh, setDashboard } = useWorkspace();
-  const [slug, setSlug] = useState("");
-  const [addError, setAddError] = useState("");
-  const [adding, setAdding] = useState(false);
+  const { session, dashboard, loading, error, refresh, showToast } = useWorkspace();
   const [group, setGroup] = useState("open");
   const [samples, setSamples] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    if (!loading && params.get("add") === "1" && !dialog.current?.open) dialog.current?.showModal();
-  }, [params, loading]);
 
-  async function addRepository(e: FormEvent) {
-    e.preventDefault();
-    const repo = slug
-      .trim()
-      .replace(/^https?:\/\/github\.com\//i, "")
-      .replace(/\/+$/, "")
-      .replace(/\.git$/i, "");
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
-      setAddError("Enter owner/repo or a GitHub repository URL.");
-      return;
-    }
-    setAdding(true);
-    setAddError("");
-    try {
-      const dash = await api<Dashboard>("/api/v1/audit-github", {
-        method: "POST",
-        body: JSON.stringify({ repo }),
-      });
-      setDashboard(dash);
-      const added = dash.repositories.find(
-        (rv) => rv.repository.full_name.toLowerCase() === repo.toLowerCase(),
-      );
-      if (added) router.push(repoHref(added.repository.full_name));
-      else {
-        setSamples(false);
-        dialog.current?.close();
-      }
-    } catch (err) {
-      setAddError(err instanceof Error ? err.message : "The scan failed. Try again.");
-    } finally {
-      setAdding(false);
-    }
-  }
-
-  if (session.oauth_required && !session.signed_in)
-    return (
-      <div className="page-body">
-        <div className="card empty-state">
-          <h2>Your workspace</h2>
-          <p>Sign in to review repositories from your GitHub account and organizations.</p>
-          <Link className="btn btn-primary" prefetch={false} href="/auth/github">
-            <GitHubMark size={16} /> Sign in with GitHub
-          </Link>
-        </div>
-      </div>
-    );
-
+  const isGitHubConnected = Boolean(session.oauth_required && session.signed_in);
   const all = dashboard?.repositories || [];
   const hasLive = all.some((rv) => !rv.is_sample);
   const hasSamples = all.some((rv) => rv.is_sample);
@@ -110,6 +59,61 @@ function Overview() {
     .sort(
       (a, b) => possibleSavings(dashboard!, b.repository.id) - possibleSavings(dashboard!, a.repository.id),
     );
+
+  // Open repository selector modal when requested via ?select_repos=1 or ?add=1 (unless inline selector is already shown)
+  const inlineSelectorActive = !loading && !error && repos.length === 0;
+  useEffect(() => {
+    const wantsModal = params.get("select_repos") === "1" || params.get("add") === "1";
+    if (!loading && wantsModal && !inlineSelectorActive && !dialog.current?.open) {
+      setModalOpen(true);
+      dialog.current?.showModal();
+    }
+  }, [params, loading, inlineSelectorActive]);
+
+  function openRepoPicker() {
+    if (inlineSelectorActive) return;
+    setModalOpen(true);
+    dialog.current?.showModal();
+  }
+
+  function closeRepoPicker() {
+    dialog.current?.close();
+    setModalOpen(false);
+  }
+
+  async function onConnectClick() {
+    setConnecting(true);
+    try {
+      await startGitHubConnect(session, "install");
+    } catch (err) {
+      setConnecting(false);
+      showToast(err instanceof Error ? err.message : "Could not connect to GitHub");
+    }
+  }
+
+  if (session.oauth_required && !session.signed_in) {
+    return (
+      <div className="page-body">
+        <div className="card empty-state" style={{ maxWidth: 520 }}>
+          <h2>Connect your GitHub workspace</h2>
+          <p>
+            Sign in with GitHub to view your installed repositories, check where TrimCI should run, and
+            inspect verified workflow diffs.
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void onConnectClick()}
+            disabled={connecting}
+          >
+            <GitHubMark size={16} />
+            {connecting ? "Connecting…" : "Continue with GitHub"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const repoMap = new Map(repos.map((rv) => [rv.repository.id, rv]));
   const findings = (dashboard?.findings || [])
     .filter((f) => repoMap.has(f.repo_id))
@@ -145,6 +149,7 @@ function Overview() {
       note: `Across ${repos.length} repositor${repos.length === 1 ? "y" : "ies"}`,
     },
   ];
+
   return (
     <>
       <header className="page-bar">
@@ -168,21 +173,43 @@ function Overview() {
             </div>
             <p className="summary">
               {sampleMode
-                ? "Explore two example repositories. All runs and pull requests here are simulated."
-                : "Review recent runner usage and prioritize workflow changes."}
+                ? "Exploring two simulated sample repositories. Connect GitHub anytime to pick your own repositories."
+                : repos.length === 0
+                  ? "Check the GitHub repositories where you want TrimCI to run."
+                  : "Review recent runner usage and prioritize workflow changes across your checked repositories."}
             </p>
           </div>
           <div className="actions">
             <Link href="/audit" className="btn">
               <FileSearch size={15} /> Review YAML
             </Link>
-            <button className="btn btn-primary" type="button" onClick={() => dialog.current?.showModal()}>
-              <Plus size={16} />
-              Scan repository
-            </button>
+            {isGitHubConnected ? (
+              !inlineSelectorActive ? (
+                <button className="btn btn-primary" type="button" onClick={openRepoPicker}>
+                  <SlidersHorizontal size={15} />
+                  Select repositories
+                </button>
+              ) : null
+            ) : (
+              <>
+                <button className="btn" type="button" onClick={openRepoPicker}>
+                  Scan public repo
+                </button>
+                <button
+                  className="btn btn-primary"
+                  type="button"
+                  onClick={() => void onConnectClick()}
+                  disabled={connecting}
+                >
+                  <GitHubMark size={16} />
+                  {connecting ? "Connecting…" : "Connect GitHub"}
+                </button>
+              </>
+            )}
           </div>
         </div>
       </header>
+
       <div className="page-body">
         {loading ? (
           <p className="muted" role="status">
@@ -197,13 +224,12 @@ function Overview() {
             </button>
           </div>
         ) : !repos.length ? (
-          <div className="card empty-state">
-            <h2>Review your first workflow</h2>
-            <p>Scan a public GitHub repository or paste your Actions YAML for a read-only check.</p>
-            <Link className="btn btn-primary" href="/audit">
-              Try a workflow <ArrowRight size={15} />
-            </Link>
-          </div>
+          <RepoSelector
+            variant="inline"
+            onSaved={() => {
+              if (params.has("select_repos") || params.has("add")) router.replace("/app");
+            }}
+          />
         ) : (
           <>
             <div className="spend-hero">
@@ -235,6 +261,7 @@ function Overview() {
                 </div>
                 {repos.map((rv) => {
                   const { owner, name } = splitRepo(rv.repository.full_name);
+                  const isScanning = rv.repository.backfill_status === "scanning";
                   return (
                     <Link
                       key={rv.repository.id}
@@ -248,34 +275,47 @@ function Overview() {
                         <div className="repo-details">
                           <div className="repo-name">{name}</div>
                           <div className="repo-owner">
-                            {owner} · {openIssueCount(dashboard!, rv.repository.id)} open
+                            {owner} ·{" "}
+                            {isScanning
+                              ? "Scanning workflows…"
+                              : `${openIssueCount(dashboard!, rv.repository.id)} open`}
                           </div>
                         </div>
                       </div>
                       <div className="repo-side">
-                        <div className="repo-save">
-                          {rv.workflow_count === 0 ? (
-                            "No workflows"
-                          ) : possibleSavings(dashboard!, rv.repository.id) > 0 ? (
-                            <>
-                              {money(possibleSavings(dashboard!, rv.repository.id))}
-                              <small>/mo</small>
-                            </>
-                          ) : (
-                            "Unpriced"
-                          )}
-                        </div>
-                        <span className={rv.near_ten_gb_cliff ? "cache-label warn-text" : "cache-label"}>
-                          {rv.cache_entry_count
-                            ? `${rv.cache_active_gb.toFixed(1)} GB cached`
-                            : "No cache data"}
-                        </span>
+                        {isScanning ? (
+                          <span className="scanning-pill">
+                            <Loader2 size={12} className="spin-icon" aria-hidden="true" />
+                            Scanning
+                          </span>
+                        ) : (
+                          <>
+                            <div className="repo-save">
+                              {rv.workflow_count === 0 ? (
+                                "No workflows"
+                              ) : possibleSavings(dashboard!, rv.repository.id) > 0 ? (
+                                <>
+                                  {money(possibleSavings(dashboard!, rv.repository.id))}
+                                  <small>/mo</small>
+                                </>
+                              ) : (
+                                "Unpriced"
+                              )}
+                            </div>
+                            <span className={rv.near_ten_gb_cliff ? "cache-label warn-text" : "cache-label"}>
+                              {rv.cache_entry_count
+                                ? `${rv.cache_active_gb.toFixed(1)} GB cached`
+                                : "No cache data"}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </Link>
                   );
                 })}
-                <button type="button" className="scan-inline" onClick={() => dialog.current?.showModal()}>
-                  Scan a repository <ArrowUpRight size={15} />
+                <button type="button" className="scan-inline" onClick={openRepoPicker}>
+                  {isGitHubConnected ? "Check or uncheck repositories" : "Connect GitHub repositories"}
+                  <ArrowUpRight size={15} />
                 </button>
               </section>
             </div>
@@ -347,58 +387,26 @@ function Overview() {
           </>
         )}
       </div>
+
       <dialog
-        className="add-repo-dialog"
+        className="repo-picker-dialog"
         ref={dialog}
-        aria-labelledby="scan-heading"
+        aria-labelledby="repo-picker-modal-heading"
         onClose={() => {
-          if (params.has("add")) router.replace("/app");
-        }}
-        onCancel={(e) => {
-          if (adding) e.preventDefault();
+          setModalOpen(false);
+          if (params.has("add") || params.has("select_repos")) router.replace("/app");
         }}
       >
-        <form onSubmit={addRepository}>
-          <div className="dialog-title">
-            <h2 id="scan-heading">Scan a repository</h2>
-            <button
-              type="button"
-              disabled={adding}
-              aria-label="Close"
-              onClick={() => dialog.current?.close()}
-            >
-              <X size={18} />
-            </button>
-          </div>
-          <p>
-            Read workflows and recent runs from a public GitHub repository
-            {session.oauth_required ? " you own or administer" : ""}. This scan makes no changes on GitHub.
-          </p>
-          <label htmlFor="repo-name">Repository name or URL</label>
-          <input
-            autoFocus
-            className="input"
-            id="repo-name"
-            value={slug}
-            onChange={(e) => setSlug(e.target.value)}
-            placeholder="owner/repository"
-            required
-            autoComplete="off"
-            disabled={adding}
+        {modalOpen ? (
+          <RepoSelector
+            variant="modal"
+            headingId="repo-picker-modal-heading"
+            onClose={closeRepoPicker}
+            onSaved={() => {
+              setSamples(false);
+            }}
           />
-          {addError && (
-            <p className="add-error" role="alert">
-              {addError}
-            </p>
-          )}
-          <button className="btn btn-primary" disabled={adding}>
-            <GitHubMark size={16} />
-            {adding ? "Reading workflows and runs…" : "Scan repository"}
-          </button>
-          <Link className="muted" href="/audit">
-            Or paste a private workflow <ArrowRight size={14} />
-          </Link>
-        </form>
+        ) : null}
       </dialog>
     </>
   );
