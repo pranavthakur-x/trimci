@@ -19,11 +19,11 @@ export const RULE_SUMMARIES: Record<string, string> = {
   CONCURRENCY_CANCEL:
     "When a pull request gets a new commit, older runs of this workflow keep going. Canceling those outdated runs saves the minutes they would have used.",
   DUPLICATE_PUSH_PR_TRIGGER:
-    "This workflow runs on every push and on every pull request. For commits that already have a pull request, the same work runs twice.",
+    "Push and pull request triggers can run the same commit twice. Keep push coverage for branches that need it, including branches without open pull requests.",
   MISSING_PATH_FILTERS:
-    "Pull requests that only change documentation still run the full workflow. Skipping those runs avoids paying for checks that cannot fail on docs.",
+    "Some pull requests only change documentation. Check that skipping work preserves required checks and documentation tests. Savings are an upper bound because setup can still run.",
   MISSING_DEP_CACHE:
-    "Dependencies are downloaded from scratch on every run. Caching them against the lockfile skips that download when nothing changed.",
+    "This job installs dependencies without an explicit cache. Verify the lockfile path, then compare cold and warm runs.",
   BROKEN_OR_THRASHING_CACHE:
     "The cache key changes too often, or later runs rarely reuse what was saved. Fixing the key lets later runs restore the earlier cache.",
   MISSING_DOCKER_GHA_CACHE:
@@ -35,15 +35,15 @@ export const RULE_SUMMARIES: Record<string, string> = {
   MICRO_JOB_ROUNDING_TAX:
     "Several very short jobs each get billed for a full minute. Combining them into one job avoids paying that rounding more than once.",
   MACOS_WINDOWS_OVERKILL:
-    "This job does not use macOS or Windows tools, but it runs on those more expensive machines. Moving it to Linux keeps the same checks at a lower rate.",
+    "No platform-specific tools were detected. Run the job on Linux and check native dependencies and required OS coverage before switching.",
   ARM64_RUNNER_ARBITRAGE:
     "This job runs on a large x64 Linux machine. The same size ARM machine costs less per minute for this kind of work.",
   OVERSIZED_RUNNER_RIGHTSIZE:
-    "This job uses a large runner that it does not fill. A smaller runner costs less and is enough for the work.",
+    "This job uses a large runner that it does not fill. Benchmark a smaller runner to check memory usage and build time.",
   SHALLOW_CHECKOUT_OPTIMIZATION:
     "Checkout downloads the full git history, but no step in this job reads that history. A shallow clone is enough.",
   CRITICAL_PATH_PARALLEL_SHARD:
-    "This job waits for a lint or format job that does not produce files it needs. Running them at the same time shortens the pull request wait.",
+    "No artifact exchange was detected. Confirm that the upstream job is not a required gate before running these jobs in parallel.",
 };
 
 export const ISSUE_GROUPS = [

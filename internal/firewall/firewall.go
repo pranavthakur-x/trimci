@@ -10,134 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/trimci/trimci/internal/astutil"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/obs"
-	"github.com/trimci/trimci/internal/pricing"
 )
 
-// ============================================================================
-// Lock 1: Shift-Left PR Cost Guardrail (Blocks New CI Waste on Teammate PRs!)
-// ============================================================================
-
-// GuardrailReport summarizes the monthly dollar delta when a developer modifies `.github/workflows/*.yml`.
-type GuardrailReport struct {
-	WorkflowPath     string   `json:"workflow_path"`
-	HasCostIncrease  bool     `json:"has_cost_increase"`
-	MonthlyDeltaUSD  float64  `json:"monthly_delta_usd"`
-	Regressions      []string `json:"regressions"`
-	MarkdownComment  string   `json:"markdown_comment"`
-}
-
-// EvaluateWorkflowPRDiff compares a workflow before and after a developer's PR edit,
-// catching runner tier inflation, removed concurrency blocks, removed path filters, and removed caches.
-func EvaluateWorkflowPRDiff(
-	ctx context.Context,
-	repo domain.Repository,
-	workflowPath string,
-	beforeYAML, afterYAML []byte,
-	monthlyRuns float64,
-) (rep GuardrailReport, err error) {
-	ctx, span := obs.StartSpan(ctx, "firewall.EvaluateWorkflowPRDiff", slog.String("workflow", workflowPath))
-	defer span.End(&err)
-
-	if monthlyRuns <= 0 {
-		monthlyRuns = 150.0
-	}
-	afterParsed, aErr := astutil.ParseWorkflow(ctx, workflowPath, afterYAML)
-	if aErr != nil {
-		return GuardrailReport{}, aErr
-	}
-
-	var beforeParsed *astutil.ParsedWorkflow
-	if len(strings.TrimSpace(string(beforeYAML))) > 0 {
-		beforeParsed, _ = astutil.ParseWorkflow(ctx, workflowPath, beforeYAML)
-	}
-
-	beforePerRunUSD := estimatePerRunExpectedCost(ctx, repo, beforeParsed)
-	afterPerRunUSD := estimatePerRunExpectedCost(ctx, repo, afterParsed)
-
-	var regressions []string
-	var extraPenaltyMonthlyUSD float64
-
-	if beforeParsed != nil && beforeParsed.Workflow != nil && afterParsed.Workflow != nil {
-		// Check 1: Removed `concurrency` cancellation
-		if beforeParsed.Workflow.Concurrency != nil && afterParsed.Workflow.Concurrency == nil {
-			regressions = append(regressions, "Removed `concurrency` auto-cancellation block (allows superseded PR commits to burn duplicate minutes)")
-			extraPenaltyMonthlyUSD += afterPerRunUSD * monthlyRuns * 0.22
-		}
-		// Check 2: Removed `paths-ignore` or `paths` filter on pull_request
-		bPR := beforeParsed.FindWebhookEvent("pull_request")
-		aPR := afterParsed.FindWebhookEvent("pull_request")
-		if bPR != nil && aPR != nil {
-			hadFilter := (bPR.Paths != nil && !bPR.Paths.IsEmpty()) || (bPR.PathsIgnore != nil && !bPR.PathsIgnore.IsEmpty())
-			hasFilter := (aPR.Paths != nil && !aPR.Paths.IsEmpty()) || (aPR.PathsIgnore != nil && !aPR.PathsIgnore.IsEmpty())
-			if hadFilter && !hasFilter {
-				regressions = append(regressions, "Removed `paths` / `paths-ignore` filter on `pull_request` (docs-only commits will trigger full CI)")
-				extraPenaltyMonthlyUSD += afterPerRunUSD * monthlyRuns * 0.12
-			}
-		}
-	}
-
-	// Check 3: Runner tier / OS cost escalation (e.g. ubuntu-latest -> macos-latest or 16-core runner)
-	if afterPerRunUSD > beforePerRunUSD+0.005 {
-		regressions = append(regressions, fmt.Sprintf("Runner compute rate per run increased from `$%.3f` to `$%.3f`", beforePerRunUSD, afterPerRunUSD))
-	}
-
-	deltaMonthly := math.Round(((afterPerRunUSD-beforePerRunUSD)*monthlyRuns+extraPenaltyMonthlyUSD)*100) / 100
-	rep = GuardrailReport{
-		WorkflowPath:    workflowPath,
-		HasCostIncrease: deltaMonthly >= 10.0 || len(regressions) > 0,
-		MonthlyDeltaUSD: deltaMonthly,
-		Regressions:     regressions,
-	}
-
-	if rep.HasCostIncrease {
-		var md strings.Builder
-		fmt.Fprintf(&md, "### 💸 TrimCI Cost Guardrail: `+$%.2f/mo` projected CI impact in `%s`\n\n", math.Max(deltaMonthly, 0), workflowPath)
-		for _, r := range regressions {
-			md.WriteString("- ⚠️ " + r + "\n")
-		}
-		fmt.Fprintf(&md, "\n*Calculated against %.0f monthly runs on `%s`.*\n", monthlyRuns, repo.FullName)
-		rep.MarkdownComment = md.String()
-	}
-
-	return rep, nil
-}
-
-func estimatePerRunExpectedCost(ctx context.Context, repo domain.Repository, pw *astutil.ParsedWorkflow) float64 {
-	if pw == nil || pw.Workflow == nil {
-		return 0
-	}
-	var sum float64
-	for _, job := range pw.Workflow.Jobs {
-		if job == nil {
-			continue
-		}
-		var labels []string
-		if job.RunsOn != nil {
-			for _, l := range job.RunsOn.Labels {
-				if l != nil {
-					labels = append(labels, l.Value)
-				}
-			}
-		}
-		spec := pricing.ResolveRunnerSpec(ctx, labels, true, repo.Config.CustomRunnerRatesPerMin)
-		matrixMult := 1
-		if job.Strategy != nil && job.Strategy.Matrix != nil {
-			for _, row := range job.Strategy.Matrix.Rows {
-				if row != nil && len(row.Values) > 1 {
-					matrixMult *= len(row.Values)
-				}
-			}
-		}
-		// Assume conservative 4 billed minutes per job leg when comparing static PR workflow edits.
-		sum += 4.0 * spec.RatePerMinUSD * float64(matrixMult)
-	}
-	return sum
-}
-
-// ============================================================================
 // Lock 2: Active 10 GB Merged-Branch Cache Garbage Collector
 // ============================================================================
 
@@ -174,7 +50,7 @@ func SelectEvictableCaches(
 	var candidates []domain.CacheEntryMeta
 	for _, entry := range snap.Entries {
 		ref := strings.TrimSpace(entry.Ref)
-		if ref == "" || strings.EqualFold(ref, protectedRef1) || strings.EqualFold(ref, defaultBranch) {
+		if !strings.HasPrefix(ref, "refs/pull/") || !strings.HasSuffix(ref, "/merge") || strings.EqualFold(ref, protectedRef1) || strings.EqualFold(ref, defaultBranch) {
 			continue // NEVER delete default branch shared base caches!
 		}
 		if openPRRefs[ref] {
@@ -312,16 +188,16 @@ func RenderControlCenterIssue(repo domain.Repository, findings []domain.Finding,
 
 	var b strings.Builder
 	b.WriteString("# ⚡ TrimCI Savings Control Center\n")
-	fmt.Fprintf(&b, "> Scanned `%s` (%d workflow runs) · **Available Savings: $%.2f/mo (%d billed mins/mo)**",
+	fmt.Fprintf(&b, "> Scanned `%s` (%d workflow runs) · **Estimated savings $%.2f/mo (%d billed mins/mo)**",
 		repo.FullName, totalRuns, totalPendingUSD, totalPendingMins)
 	if realizedMonthlyUSD > 0 {
-		fmt.Fprintf(&b, " · **Verified Realized Savings: $%.2f/mo**", realizedMonthlyUSD)
+		fmt.Fprintf(&b, " · **Measured monthly estimate $%.2f/mo**", realizedMonthlyUSD)
 	}
 	b.WriteString("\n\n")
 
 	if len(findings) == 0 {
-		b.WriteString("### ✅ CI Efficiency Top 10% — Zero Waste Detected\n")
-		b.WriteString("Your workflows already follow caching, concurrency, and runner sizing best practices.\n\n")
+		b.WriteString("### No changes to suggest\n")
+		b.WriteString("No patch cleared the current checks and savings threshold. Coverage depends on available job history.\n\n")
 	} else {
 		b.WriteString("### 🎯 Ready Optimizations *(Tick any box to open an atomic, live-benchmarked PR)*\n")
 		for _, f := range findings {
@@ -335,14 +211,14 @@ func RenderControlCenterIssue(repo domain.Repository, findings []domain.Finding,
 		b.WriteString("\n")
 	}
 
-	b.WriteString("### 🤖 Autopilot Settings *(Tick or untick to update — zero config file required)*\n")
-	fmt.Fprintf(&b, "- [%s] Automatically open **max %d PR per week** (highest-savings first) <!-- trimci:setting:auto_pr -->\n",
-		boolMark(repo.Config.Mode != domain.ModeReadOnly), max(1, repo.Config.MaxOpenPRs))
+	b.WriteString("### Repository settings\n")
+	fmt.Fprintf(&b, "- [%s] Automatically open draft PRs with at most **%d active at once** <!-- trimci:setting:auto_pr -->\n",
+		boolMark(repo.Config.Mode != domain.ModeReadOnly && repo.Config.MaxOpenPRs > 0), repo.Config.MaxOpenPRs)
 	fmt.Fprintf(&b, "- [%s] Verify PRs silently as **Draft PRs** before requesting review <!-- trimci:setting:draft_first -->\n",
 		boolMark(repo.Config.OpenAsDraftFirst))
 	fmt.Fprintf(&b, "- [%s] Enable **PR Cost Guardrail** comments on `.github/workflows/*` edits <!-- trimci:setting:cost_guardrail -->\n",
 		boolMark(repo.Config.EnablePRCostGuardrail))
-	fmt.Fprintf(&b, "- [%s] Enable **10 GB Cache Cliff Auto-Cleaner** for merged branches <!-- trimci:setting:cache_cleaner -->\n",
+	fmt.Fprintf(&b, "- [%s] Clean up stale caches for closed pull requests <!-- trimci:setting:cache_cleaner -->\n",
 		boolMark(repo.Config.EnableCacheAutoCleaner))
 
 	return b.String()

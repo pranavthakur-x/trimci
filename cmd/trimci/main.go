@@ -324,12 +324,12 @@ func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsD
 		enc := json.NewEncoder(cmd.OutOrStdout())
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(map[string]any{
-			"request_id":               reqID,
-			"repository":               repoName,
+			"request_id":                reqID,
+			"repository":                repoName,
 			"total_monthly_savings_usd": totalUSD,
 			"total_monthly_mins_saved":  totalMins,
-			"findings_count":           len(findings),
-			"findings":                 findings,
+			"findings_count":            len(findings),
+			"findings":                  findings,
 		})
 		return
 	}
@@ -338,26 +338,33 @@ func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsD
 	fmt.Fprintf(out, "========================================================================\n")
 	fmt.Fprintf(out, "⚡ TrimCI Audit Report — %s (Request ID: %s)\n", repoName, reqID)
 	if wfCount >= 0 {
-		fmt.Fprintf(out, "   Scanned %d workflow file(s) · Found %d verified optimization(s)\n", wfCount, len(findings))
+		fmt.Fprintf(out, "   Scanned %d workflow file(s) · Found %d checked patch(es)\n", wfCount, len(findings))
 	} else {
-		fmt.Fprintf(out, "   Scanned live %d-day GitHub Actions telemetry · Found %d verified optimization(s)\n", obsDays, len(findings))
+		fmt.Fprintf(out, "   Scanned up to %d days of sampled GitHub Actions runs · Found %d checked patch(es)\n", obsDays, len(findings))
 	}
-	fmt.Fprintf(out, "   Projected Monthly Savings: $%.2f/mo (%d billed mins/mo)\n", totalUSD, totalMins)
+	if obsDays == 0 {
+		fmt.Fprintln(out, "   Static review. Run history is needed to estimate monthly savings.")
+	} else {
+		fmt.Fprintf(out, "   Estimated savings $%.2f/mo (%d billed mins/mo). Estimates may overlap.\n", totalUSD, totalMins)
+	}
 	fmt.Fprintf(out, "========================================================================\n\n")
 
 	if len(findings) == 0 {
-		fmt.Fprintln(out, "✅ CI Efficiency Top 10% — Zero actionable waste detected.")
+		fmt.Fprintln(out, "No patch passed the checks for the available workflows and run history.")
 		return
 	}
 
 	for idx, f := range findings {
-		fmt.Fprintf(out, "[%d] %s  (-$%.2f/mo | %d min/mo | Confidence: %s)\n",
-			idx+1, f.Title, f.EstMonthlySavingsUSD, f.EstMonthlyMinsSaved, f.Confidence)
+		impact := "unpriced"
+		if f.EstMonthlySavingsUSD > 0 || f.EstMonthlyMinsSaved > 0 {
+			impact = fmt.Sprintf("estimated $%.2f/mo, %d min/mo", f.EstMonthlySavingsUSD, f.EstMonthlyMinsSaved)
+		}
+		fmt.Fprintf(out, "[%d] %s  (%s, %s confidence)\n", idx+1, f.Title, impact, f.Confidence)
 		fmt.Fprintf(out, "    Rule:     %s\n", f.RuleID)
 		fmt.Fprintf(out, "    Workflow: %s\n", f.WorkflowPath)
 		fmt.Fprintf(out, "    Why:      %s\n", f.Rationale)
 		if f.UnifiedDiffPreview != "" {
-			fmt.Fprintln(out, "    Verified Surgical Diff (passed actionlint + mvdan/sh + 0-comment-loss):")
+			fmt.Fprintln(out, "    Proposed diff after static checks")
 			for _, line := range strings.Split(strings.TrimSuffix(f.UnifiedDiffPreview, "\n"), "\n") {
 				fmt.Fprintf(out, "      %s\n", line)
 			}

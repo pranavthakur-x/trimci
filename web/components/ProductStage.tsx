@@ -1,164 +1,131 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Check, GitPullRequest } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
-import { NumberTicker, SPRING_SNAPPY } from "./MotionPrimitives";
-import { BorderBeam } from "./ui/border-beam";
+import { useState } from "react";
+import { ArrowUpRight, Check, ChevronDown, Copy, FileCode2, GitBranch, TrendingDown } from "lucide-react";
+import Link from "next/link";
+import { GitHubMark } from "./Brand";
+import { money } from "@/lib/format";
 
-const SCENARIOS = [
-  {
-    id: "runner",
-    label: "Wrong runner",
-    file: ".github/workflows/frontend-ci.yml",
-    saveMonthly: 164.3,
-    minsSaved: 1840,
-    badge: "CI checked · 71% faster",
-    diff: [
-      { kind: "hunk", text: "@@ -6,5 +6,5 @@ jobs:" },
-      { kind: "ctx", text: "   frontend-ci:" },
-      { kind: "del", text: "-    runs-on: macos-latest # copied from mobile repo" },
-      { kind: "add", text: "+    runs-on: ubuntu-latest # copied from mobile repo" },
-      { kind: "add", text: "+    timeout-minutes: 20" },
-    ],
-  },
-  {
-    id: "duplicate",
-    label: "Duplicate runs",
-    file: ".github/workflows/ci.yml",
-    saveMonthly: 68.4,
-    minsSaved: 920,
-    badge: "Draft PR #214 · quiet",
-    diff: [
-      { kind: "hunk", text: "@@ -3,3 +3,7 @@ on: [pull_request]" },
-      { kind: "add", text: "+ concurrency:" },
-      { kind: "add", text: "+   group: ${{ github.workflow }}-${{ github.ref }}" },
-      { kind: "add", text: "+   cancel-in-progress: ${{ github.event_name == 'pull_request' }}" },
-      { kind: "ctx", text: " jobs:" },
-    ],
-  },
-  {
-    id: "cache",
-    label: "Missing cache",
-    file: ".github/workflows/container.yml",
-    saveMonthly: 94.8,
-    minsSaved: 1120,
-    badge: "CI checked · 58% faster",
-    diff: [
-      { kind: "hunk", text: "@@ -11,4 +11,8 @@" },
-      { kind: "add", text: "+      - name: Set up Docker Buildx" },
-      { kind: "add", text: "+        uses: docker/setup-buildx-action@v3" },
-      { kind: "ctx", text: "       - uses: docker/build-push-action@v6" },
-      { kind: "add", text: "+          cache-from: type=gha" },
-      { kind: "add", text: "+          cache-to: type=gha,mode=max" },
-    ],
-  },
+// A transparent example of the runner-only model. Keep the two rates in sync with internal/pricing.
+const MAC = 0.062;
+const LINUX = 0.006;
+const minutes = 4;
+const lines = [
+  ["", "jobs:"],
+  ["", "  build:"],
+  ["-", "    runs-on: macos-latest"],
+  ["+", "    runs-on: ubuntu-latest"],
+  ["", "    steps:"],
+  ["", "      - uses: actions/checkout@v4"],
+  ["", "        with:"],
+  ["", "          fetch-depth: 0"],
 ];
 
 export function ProductStage() {
-  const [activeIdx, setActiveIdx] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const [runs, setRuns] = useState(500);
+  const [copy, setCopy] = useState("Copy change");
+  const before = runs * minutes * MAC;
+  const after = runs * minutes * LINUX;
 
-  useEffect(() => {
-    if (paused) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const id = window.setInterval(() => {
-      setActiveIdx((n) => (n + 1) % SCENARIOS.length);
-    }, 3800);
-    return () => window.clearInterval(id);
-  }, [paused]);
-
-  const current = SCENARIOS[activeIdx];
+  async function copyLine() {
+    try {
+      await navigator.clipboard.writeText("    runs-on: ubuntu-latest");
+      setCopy("Copied");
+    } catch {
+      setCopy("Copy unavailable");
+    }
+    window.setTimeout(() => setCopy("Copy change"), 1800);
+  }
 
   return (
-    <div
-      className="relative overflow-hidden rounded-2xl border border-white/10 bg-[#121215] shadow-[0_24px_80px_-24px_rgba(0,0,0,0.85)]"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-    >
-      <BorderBeam size={140} duration={9} colorFrom="#ff5a1f" colorTo="#fb923c" borderWidth={1.2} />
-
-      {/* Top Interactive Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/8 px-4 py-3 sm:px-5">
-        <div className="flex items-center gap-1 rounded-lg border border-white/8 bg-[#0b0b0c] p-1" role="tablist">
-          {SCENARIOS.map((sc, idx) => {
-            const isOn = idx === activeIdx;
-            return (
-              <button
-                key={sc.id}
-                type="button"
-                role="tab"
-                aria-selected={isOn}
-                onClick={() => setActiveIdx(idx)}
-                className={`relative rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
-                  isOn ? "text-zinc-50" : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                {isOn ? (
-                  <motion.span
-                    layoutId="hero-scenario-pill"
-                    className="absolute inset-0 rounded-md border border-white/10 bg-zinc-800/90"
-                    transition={SPRING_SNAPPY}
-                  />
-                ) : null}
-                <span className="relative z-10">{sc.label}</span>
-              </button>
-            );
-          })}
+    <section className="example-frame" id="example" aria-label="Interactive sample workflow review">
+      <div className="example-surface">
+        <div className="example-bar">
+          <div className="sample-repo">
+            <GitHubMark size={21} />
+            <span>acme</span>
+            <b>/</b>
+            <strong>web-app</strong>
+            <span className="sample-branch">
+              <GitBranch size={13} /> main
+            </span>
+          </div>
+          <span className="sample-stamp">Example review</span>
         </div>
-
-        <div className="flex items-center gap-3 font-mono text-xs">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2.5 py-1 font-semibold text-emerald-300">
-            -<NumberTicker value={current.saveMonthly} prefix="$" suffix="/mo" decimals={2} />
-          </span>
-          <span className="text-zinc-400">
-            <NumberTicker value={current.minsSaved} suffix=" min/mo" />
-          </span>
-        </div>
-      </div>
-
-      {/* File Header */}
-      <div className="flex items-center justify-between border-b border-white/6 bg-[#0d0d10] px-5 py-2.5 text-xs">
-        <span className="inline-flex items-center gap-2 font-mono text-zinc-300">
-          <GitPullRequest size={13} className="text-[#ff5a1f]" aria-hidden="true" />
-          {current.file}
-        </span>
-        <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-emerald-400">
-          <Check size={12} aria-hidden="true" />
-          {current.badge}
-        </span>
-      </div>
-
-      {/* Animated Diff Body */}
-      <div className="min-h-[172px] bg-[#0a0a0c] py-3">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={current.id}
-            initial={{ opacity: 0, y: 5 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -5 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="flex flex-col"
-          >
-            {current.diff.map((line, i) => (
-              <code
-                key={`${current.id}-${i}`}
-                className={`block overflow-x-auto whitespace-pre px-5 py-0.5 font-mono text-[12.5px] leading-6 ${
-                  line.kind === "add"
-                    ? "bg-emerald-500/12 text-emerald-300"
-                    : line.kind === "del"
-                      ? "bg-rose-500/12 text-rose-300"
-                      : line.kind === "hunk"
-                        ? "text-zinc-500"
-                        : "text-zinc-400"
-                }`}
-              >
-                {line.text}
-              </code>
+        <div className="example-content">
+          <div className="example-cost">
+            <div className="sample-label">
+              <TrendingDown size={17} />
+              Estimated savings
+            </div>
+            <p className="sample-amount" aria-live="polite">
+              {money(before - after)}
+              <span>/mo</span>
+            </p>
+            {[
+              [before, "macOS"],
+              [after, "Linux"],
+            ].map(([cost, label]) => (
+              <div className="sample-comparison" key={label}>
+                <span>{label}</span>
+                <div>
+                  <i style={{ width: `${(Number(cost) / before) * 100}%` }} />
+                </div>
+                <strong>{money(Number(cost))}</strong>
+              </div>
             ))}
-          </motion.div>
-        </AnimatePresence>
+            <div className="sample-assumptions">
+              <label>
+                <select
+                  aria-label="Example monthly workflow runs"
+                  value={runs}
+                  onChange={(e) => setRuns(Number(e.target.value))}
+                >
+                  {[100, 250, 500, 1000, 2500].map((n) => (
+                    <option key={n} value={n}>
+                      {n.toLocaleString("en-US")} runs/mo
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={13} />
+              </label>
+              <span>× {minutes} min per run</span>
+            </div>
+          </div>
+          <div className="example-fix">
+            <div className="sample-file">
+              <FileCode2 size={16} />
+              <span>
+                .github/workflows/<strong>ci.yml</strong>
+              </span>
+              <button type="button" onClick={() => void copyLine()} aria-label={copy} title={copy}>
+                {copy === "Copied" ? <Check size={15} /> : <Copy size={15} />}
+                {copy !== "Copy change" ? copy : null}
+              </button>
+            </div>
+            <div className="sample-lines">
+              {lines.map(([sign, code], i) => {
+                const [key, value] = code.split(":");
+                return (
+                  <div key={i} data-sign={sign}>
+                    <b>{[4, 5, 6, 6, 7, 8, 9, 10][i]}</b>
+                    <i>{sign || " "}</i>
+                    <code>
+                      <span>{key}</span>:{value}
+                    </code>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+        <div className="example-foot">
+          <p>Private repository rates. Check that the build works on Linux before switching.</p>
+          <Link href={`/audit?example=macos_overkill&runs=${runs}`}>
+            Run this example <ArrowUpRight size={15} />
+          </Link>
+        </div>
       </div>
-    </div>
+    </section>
   );
 }

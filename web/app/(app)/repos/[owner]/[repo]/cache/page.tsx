@@ -8,14 +8,23 @@ import { cacheSentence, findRepo } from "@/lib/format";
 
 export default function RepoCachePage() {
   const params = useParams<{ owner: string; repo: string }>();
-  const { dashboard, loading, showToast } = useWorkspace();
-  if (loading || !dashboard) return <div className="page-body"><p className="muted">Loading…</p></div>;
+  const { dashboard, error, loading, showToast } = useWorkspace();
+  if (loading || !dashboard)
+    return (
+      <div className="page-body">
+        <p className="muted">{error || "Loading…"}</p>
+      </div>
+    );
   const rv = findRepo(dashboard, decodeURIComponent(params.owner), decodeURIComponent(params.repo));
   if (!rv) {
     return (
       <>
-        <header className="page-bar"><h1>Repository not found</h1></header>
-        <div className="page-body"><p className="muted">That repository is not in this workspace.</p></div>
+        <header className="page-bar">
+          <h1>Repository not found</h1>
+        </header>
+        <div className="page-body">
+          <p className="muted">That repository is not in this workspace.</p>
+        </div>
       </>
     );
   }
@@ -27,8 +36,10 @@ export default function RepoCachePage() {
       <div className="page-body">
         <div className="card cache-card">
           <div>
-            <span className="cache-figure"><NumberTicker value={used} suffix=" GB" decimals={1} /></span>
-            <span className="cache-of">of 10 GB · 8.0 GB eviction cliff</span>
+            <span className="cache-figure">
+              <NumberTicker value={used} suffix=" GB" decimals={1} />
+            </span>
+            <span className="cache-of">of 10 GB by default · warning at 8 GB</span>
           </div>
           <AnimatedMeter pct={pct} warn={rv.near_ten_gb_cliff} large showCliff />
           <p className={`cache-copy${rv.near_ten_gb_cliff ? " is-warn" : ""}`}>{cacheSentence(rv)}</p>

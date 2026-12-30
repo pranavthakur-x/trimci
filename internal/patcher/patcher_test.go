@@ -292,6 +292,12 @@ jobs:
 		t.Fatalf("expected native zero-dependency git diff step (id: trimci_changes), got:\n%s", string(resPath.PatchedYAML))
 	}
 
+	for _, required := range []string{"fetch-depth: 2", "if: steps.trimci_changes.outputs.docs_only != 'true'", "--no-renames -z", "|| exit 0", "github.event_name == 'pull_request'"} {
+		if !strings.Contains(string(resPath.PatchedYAML), required) {
+			t.Errorf("missing guard %s", required)
+		}
+	}
+
 	// 4. 20,000-line Giant YAML OOM Guard: O(1) prefix/suffix trim must compute surgical diff in <150ms!
 	var giantBefore, giantAfter strings.Builder
 	for i := 0; i < 10_000; i++ {

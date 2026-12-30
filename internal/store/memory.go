@@ -664,6 +664,12 @@ func (m *MemoryStore) RecordRealizedSavings(ctx context.Context, rs domain.Reali
 		rs.ID = obs.NewID("sav")
 	}
 	m.mu.Lock()
+	for _, prev := range m.realized {
+		if rs.PRID != "" && prev.PRID == rs.PRID {
+			m.mu.Unlock()
+			return nil
+		}
+	}
 	m.realized = append(m.realized, rs)
 	m.mu.Unlock()
 	return nil

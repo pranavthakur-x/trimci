@@ -80,6 +80,10 @@ func ScanHardcodedSecrets(rawYAML []byte) []SecretDetection {
 			findings = append(findings, SecretDetection{Kind: "stripe_secret_key", Line: lineNum})
 		case reSlackToken.MatchString(line):
 			findings = append(findings, SecretDetection{Kind: "slack_token", Line: lineNum})
+		case reJWT.MatchString(line):
+			findings = append(findings, SecretDetection{Kind: "jwt", Line: lineNum})
+		case reURLBasicAuth.MatchString(line):
+			findings = append(findings, SecretDetection{Kind: "url_password", Line: lineNum})
 		case reAIKey.MatchString(line):
 			findings = append(findings, SecretDetection{Kind: "api_secret_key", Line: lineNum})
 		case strings.Contains(line, "-----BEGIN") && strings.Contains(line, "PRIVATE KEY-----"):

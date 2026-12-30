@@ -8,7 +8,11 @@ export type Repository = {
   is_enabled: boolean;
 };
 
+export type UsageDay = { date: string; job_count: number; minutes: number; cost: number };
+
 export type RepoView = {
+  workflow_count?: number;
+  usage: UsageDay[] | null;
   repository: Repository;
   cache_active_gb: number;
   cache_usage_pct: number;
@@ -30,6 +34,13 @@ export type Finding = {
   est_pr_latency_saved_sec: number;
   title: string;
   rationale: string;
+  evidence: {
+    observation_days: number;
+    sampled_runs_count: number;
+    baseline_p50_seconds?: number;
+    summary: string;
+    evidence_run_ids?: number[];
+  };
   unified_diff_preview?: string;
 };
 
@@ -69,17 +80,46 @@ export type Session = {
   login: string;
   orgs: string[] | null;
   billing_configured: boolean;
+  ai_configured: boolean;
 };
 
+export type Scenario = { monthly_runs: number; minutes_per_job: number; public: boolean };
+export type JobCost = {
+  job: string;
+  runner: string;
+  rate: number;
+  copies: number;
+  monthly_usd: number;
+  excluded?: string;
+};
+export type Projection = { jobs: JobCost[] | null; monthly_usd: number; partial: boolean };
+export type ReviewNote = {
+  job: string;
+  step: number;
+  line: number;
+  title: string;
+  reason: string;
+  check: string;
+};
 export type AnalyzeResult = {
   findings: Finding[];
-  secret_warnings?: unknown[];
+  patches?: Record<string, string>;
+  projection: Projection;
+  scenario: Scenario;
+  diagnostics: string[] | null;
+  secret_warnings: { kind: string; line: number }[] | null;
+  withheld: number;
+  ai_review?: { inspected: string[]; notes: ReviewNote[] };
+  ai_notice?: string;
 };
 
 export type CompareResult = {
   has_cost_increase: boolean;
   monthly_delta_usd: number;
   regressions?: string[];
+  before: Projection;
+  after: Projection;
+  scenario: Scenario;
 };
 
 export type ApiError = {

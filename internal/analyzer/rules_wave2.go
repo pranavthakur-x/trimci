@@ -32,26 +32,34 @@ func (r *missingJobTimeoutRule) Detect(ctx context.Context, in *AnalysisInput) (
 		}
 
 		jobTelemetry := filterJobsByName(in.Jobs, jobID, job)
-		p99Sec := percentileDurationSec(jobTelemetry, 99)
+		var healthy []domain.WorkflowJob
+		for _, j := range jobTelemetry {
+			if j.Conclusion == "success" {
+				healthy = append(healthy, j)
+			}
+		}
+		p99Sec := percentileDurationSec(healthy, 99)
 		p50Sec := percentileDurationSec(jobTelemetry, 50)
 
+		recTimeout := 20
+		if p99Sec > 0 {
+			recTimeout = maxInt(15, pricing.BilledMinutesFromSeconds(p99Sec)*2)
+		}
+		if recTimeout >= 360 {
+			continue
+		}
 		hasHungOutlier := false
 		var wastedHungMins int
 		var wastedHungUSD float64
 		for _, j := range jobTelemetry {
 			if (p50Sec > 0 && j.DurationSeconds > p50Sec*4 && j.DurationSeconds > 1200) || j.DurationSeconds >= 3600 {
 				hasHungOutlier = true
-				safeCapMins := maxInt(15, pricing.BilledMinutesFromSeconds(p50Sec*2))
+				safeCapMins := recTimeout
 				if delta := j.BilledMinutes - safeCapMins; delta > 0 {
 					wastedHungMins += delta
 					wastedHungUSD += float64(delta) * j.RatePerMinUSD
 				}
 			}
-		}
-
-		recTimeout := 20
-		if p99Sec > 0 {
-			recTimeout = maxInt(15, pricing.BilledMinutesFromSeconds(p99Sec)*2)
 		}
 
 		var monthlyUSD float64
@@ -62,13 +70,7 @@ func (r *missingJobTimeoutRule) Detect(ctx context.Context, in *AnalysisInput) (
 			scale := 30.0 / float64(in.ObservationDays)
 			monthlyMins = int(math.Round(float64(wastedHungMins) * scale))
 			monthlyUSD = roundUSD(wastedHungUSD * scale)
-		} else if len(in.Jobs) == 0 {
-			// Static audit mode: surface defensive timeout recommendation
-			labels, _ := jobStaticLabels(job)
-			spec := pricing.ResolveRunnerSpec(ctx, labels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-			monthlyMins = 60
-			monthlyUSD = roundUSD(float64(monthlyMins) * spec.RatePerMinUSD)
-		} else {
+		} else if len(jobTelemetry) != 0 {
 			continue // No hung outliers observed in healthy telemetry -> zero PR spam!
 		}
 
@@ -78,7 +80,7 @@ func (r *missingJobTimeoutRule) Detect(ctx context.Context, in *AnalysisInput) (
 			EstMonthlySavingsUSD: monthlyUSD,
 			EstMonthlyMinsSaved:  monthlyMins,
 			Title:                fmt.Sprintf("Set `timeout-minutes: %d` on job `%s` (prevents 360m hung runner drain)", recTimeout, jobID),
-			Rationale:            fmt.Sprintf("Without `timeout-minutes`, a deadlocked test or DB connection burns up to 360 minutes per job. Capping at %d min (>= 2x P99) fails fast safely.", recTimeout),
+			Rationale:            fmt.Sprintf("Without `timeout-minutes`, a deadlocked test or DB connection burns up to 360 minutes per job. Check that %d minutes covers your slowest successful runs.", recTimeout),
 			Evidence: domain.Evidence{
 				ObservationDays:    in.ObservationDays,
 				SampledRunsCount:   len(jobTelemetry),
@@ -130,7 +132,7 @@ func (r *artifactRetentionBloatRule) Detect(_ context.Context, in *AnalysisInput
 			out = append(out, domain.Finding{
 				JobID:                jobID,
 				Confidence:           domain.ConfidenceMedium,
-				EstMonthlySavingsUSD: 28.00, // Conservative storage overage savings on active PR artifact uploads ($0.25/GB-mo * 90d->7d)
+				EstMonthlySavingsUSD: 0, // Storage savings require actual artifact sizes and plan allowances.
 				EstMonthlyMinsSaved:  0,
 				Title:                fmt.Sprintf("Cap PR artifact `retention-days: 7` in job `%s`", jobID),
 				Rationale:            "`actions/upload-artifact` defaults to 90 days of billed storage accumulation. Ephemeral PR/test artifacts rarely need retention past 7 days.",
@@ -254,7 +256,7 @@ func (r *macOSWindowsOverkillRule) Detect(ctx context.Context, in *AnalysisInput
 			continue
 		}
 
-		curSpec := pricing.ResolveRunnerSpec(ctx, labels, true, in.Repo.Config.CustomRunnerRatesPerMin)
+		curSpec := pricing.ResolveRunnerSpec(ctx, labels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
 		if curSpec.OS != domain.OSMacOS && curSpec.OS != domain.OSWindows {
 			continue
 		}
@@ -277,14 +279,7 @@ func (r *macOSWindowsOverkillRule) Detect(ctx context.Context, in *AnalysisInput
 			scale := 30.0 / float64(in.ObservationDays)
 			monthlyBilled := float64(billedMins) * scale
 			monthlyUSD = roundUSD(monthlyBilled * (curSpec.RatePerMinUSD - linuxSpec.RatePerMinUSD))
-		} else {
-			// Static estimate: 100 runs/mo * 3 min * ($0.062 - $0.006)
-			curActual := pricing.ResolveRunnerSpec(ctx, labels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-			if curActual.RatePerMinUSD > linuxSpec.RatePerMinUSD {
-				monthlyUSD = roundUSD(300.0 * (curActual.RatePerMinUSD - linuxSpec.RatePerMinUSD))
-			} else {
-				monthlyUSD = roundUSD(300.0 * (curSpec.RatePerMinUSD - 0.006))
-			}
+
 		}
 
 		out = append(out, domain.Finding{
@@ -293,7 +288,7 @@ func (r *macOSWindowsOverkillRule) Detect(ctx context.Context, in *AnalysisInput
 			EstMonthlySavingsUSD: monthlyUSD,
 			EstMonthlyMinsSaved:  0,
 			Title:                fmt.Sprintf("Move OS-agnostic job `%s` from `%s` ($%.3f/m) to `ubuntu-latest` ($0.006/m)", jobID, labels[0], curSpec.RatePerMinUSD),
-			Rationale:            fmt.Sprintf("Job `%s` runs purely OS-agnostic steps on `%s` (~10x pricier than Linux) with zero macOS/Windows toolchains.", jobID, labels[0]),
+			Rationale:            fmt.Sprintf("No platform-specific tools were recognized in job `%s` on `%s`. Check native dependencies and required OS coverage before switching.", jobID, labels[0]),
 			Evidence: domain.Evidence{
 				ObservationDays:  in.ObservationDays,
 				SampledRunsCount: len(jt),
@@ -394,7 +389,7 @@ func (r *arm64RunnerArbitrageRule) Detect(ctx context.Context, in *AnalysisInput
 		}
 
 		jt := filterJobsByName(in.Jobs, jobID, job)
-		monthlyBilled := 400.0
+		var monthlyBilled float64
 		confidence := domain.ConfidenceMedium
 		if len(jt) > 0 {
 			var billed int
@@ -515,7 +510,7 @@ func (r *oversizedRunnerRightsizeRule) Detect(ctx context.Context, in *AnalysisI
 			continue
 		}
 
-		monthlyBilled := 250.0
+		var monthlyBilled float64
 		if len(jt) > 0 {
 			var billed int
 			for _, j := range jt {
@@ -696,9 +691,6 @@ func (r *criticalPathParallelShardRule) Detect(_ context.Context, in *AnalysisIn
 
 		upTelemetry := filterJobsByName(in.Jobs, upstreamID, upstreamJob)
 		savedLatency := percentileDurationSec(upTelemetry, 50)
-		if savedLatency == 0 {
-			savedLatency = 120
-		}
 
 		// Only surface when repo objective is balanced/speed-first (since raw billed minutes stay equal).
 		if in.Repo.Config.Objective == domain.ObjectiveCostFirst && !in.IncludeBelowFloor {
@@ -711,12 +703,13 @@ func (r *criticalPathParallelShardRule) Detect(_ context.Context, in *AnalysisIn
 			EstMonthlySavingsUSD: 0,
 			EstMonthlyMinsSaved:  0,
 			EstPRLatencySavedSec: savedLatency,
-			Title:                fmt.Sprintf("Run `%s` in parallel with `%s` (-%ds PR wait time, cost-neutral)", jobID, upstreamID, savedLatency),
+			Title:                fmt.Sprintf("Check whether `%s` can run in parallel with `%s`", jobID, upstreamID),
 			Rationale:            fmt.Sprintf("Job `%s` waits for `%s` via `needs:`, even though `%s` produces zero outputs or build artifacts.", jobID, upstreamID, upstreamID),
 			Evidence: domain.Evidence{
 				ObservationDays:    in.ObservationDays,
+				SampledRunsCount:   len(upTelemetry),
 				BaselineP50Seconds: savedLatency,
-				Summary:            fmt.Sprintf("Serialized `needs: [%s]` adds %ds to every PR critical path.", upstreamID, savedLatency),
+				Summary:            fmt.Sprintf("Check whether `needs: [%s]` is a required gate before removing it.", upstreamID),
 			},
 			Patch: domain.PatchSpec{
 				RuleID:          domain.RuleCriticalPathParallelShard,

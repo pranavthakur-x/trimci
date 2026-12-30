@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { CreditCard, MessageCircle, RotateCcw, UserRound } from "lucide-react";
+import { CreditCard, MessageCircle, RotateCcw, Sparkles, UserRound } from "lucide-react";
 import { useWorkspace } from "@/components/WorkspaceProvider";
 import { api } from "@/lib/api";
 import { splitRepo } from "@/lib/format";
@@ -82,37 +82,98 @@ export default function SettingsPage() {
       </header>
       <div className="page-body settings-stack">
         <div className="card settings-card">
-          <h2><UserRound size={16} aria-hidden="true" />Account</h2>
+          <h2>
+            <UserRound size={16} aria-hidden="true" />
+            Account
+          </h2>
           {session.oauth_required ? (
             session.signed_in ? (
               <>
-                <p>Signed in as {session.login}.</p>
-                {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-                <p style={{ marginTop: 12 }}><a className="btn" href="/auth/logout">Sign out</a></p>
+                <p>
+                  Signed in as {session.login}. You can manage your own repositories and organizations where
+                  you are an owner.
+                </p>
+                <p style={{ marginTop: 12 }}>
+                  {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+                  <a className="btn" href="/auth/logout">
+                    Sign out
+                  </a>
+                </p>
               </>
             ) : (
               <>
                 <p>Sign in to manage this workspace.</p>
-                {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-                <p style={{ marginTop: 12 }}><a className="btn btn-primary" href="/auth/github">Sign in with GitHub</a></p>
+                <p style={{ marginTop: 12 }}>
+                  {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+                  <a className="btn btn-primary" href="/auth/github">
+                    Sign in with GitHub
+                  </a>
+                </p>
               </>
             )
           ) : (
             <p>This local workspace does not require sign-in.</p>
           )}
         </div>
-        <div className="card settings-card">
-          <h2><CreditCard size={16} aria-hidden="true" />Plan</h2>
-          <p>Upgrade to add more private repositories.</p>
+        <div className="card settings-card" id="ai">
+          <h2>
+            <Sparkles size={16} />
+            AI review <span className="chip">{session.ai_configured ? "Configured" : "Off"}</span>
+          </h2>
+          <p>
+            {session.ai_configured
+              ? "Enable AI review when you run a workflow check. It inspects selected jobs and suggests what to verify."
+              : "Set OPENAI_API_KEY on the API server and restart it to enable optional AI review. OPENAI_MODEL and OPENAI_BASE_URL can select a compatible provider."}
+          </p>
+          <p>
+            The reviewer sends job structure, action names and recognized commands. It cannot execute steps or
+            edit a repository. The separate finding chat sends your question and a redacted diff to the same
+            provider.
+          </p>
+          <p>
+            To opt into PR reviews on a writable GitHub App installation, set{" "}
+            <code>enableAIReview: true</code> and <code>enablePrCostGuardrail: true</code> in{" "}
+            <code>.trimci.yml</code>.
+          </p>
+        </div>
+        <div className="card settings-card" id="billing">
+          <h2>
+            <CreditCard size={16} aria-hidden="true" />
+            Plan
+          </h2>
+          <p>
+            Pro covers up to 15 private repositories for $99 per month. Team covers unlimited private
+            repositories for $299 per month.
+          </p>
           {session.billing_configured ? (
-            <form className="settings-form" onSubmit={(e) => { e.preventDefault(); void checkout("pro", org); }}>
+            <form
+              className="settings-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void checkout("pro", org);
+              }}
+            >
               <label htmlFor="billing-org">Organization</label>
-              <select id="billing-org" className="input" value={org} name="org" onChange={(e) => setOrg(e.target.value)}>
-                {(orgs.length ? orgs : [org || "Workspace"]).map((item) => <option key={item} value={item}>{item}</option>)}
+              <select
+                id="billing-org"
+                className="input"
+                value={org}
+                name="org"
+                onChange={(e) => setOrg(e.target.value)}
+              >
+                {(orgs.length ? orgs : [org || "Workspace"]).map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
               </select>
               <div className="actions-row">
-                <button type="submit" className="btn btn-primary">Upgrade to Pro</button>
-                <button type="button" className="btn" onClick={() => void checkout("team", org)}>Upgrade to Team</button>
+                <button type="submit" className="btn btn-primary">
+                  Upgrade to Pro
+                </button>
+                <button type="button" className="btn" onClick={() => void checkout("team", org)}>
+                  Upgrade to Team
+                </button>
               </div>
             </form>
           ) : (
@@ -120,26 +181,59 @@ export default function SettingsPage() {
           )}
         </div>
         <div className="card settings-card">
-          <h2><MessageCircle size={16} aria-hidden="true" />Slack reports</h2>
-          <p>Send a monthly savings report to a Slack channel.</p>
+          <h2>
+            <MessageCircle size={16} aria-hidden="true" />
+            Slack reports
+          </h2>
+          <p>Send a savings update to Slack when a measurement window closes.</p>
           <form className="settings-form" onSubmit={(e) => void saveSlack(e)}>
             <label htmlFor="slack-org">Organization</label>
-            <select id="slack-org" className="input" name="org" value={org} onChange={(e) => setOrg(e.target.value)}>
-              {(orgs.length ? orgs : [org || "Workspace"]).map((item) => <option key={item} value={item}>{item}</option>)}
+            <select
+              id="slack-org"
+              className="input"
+              name="org"
+              value={org}
+              onChange={(e) => setOrg(e.target.value)}
+            >
+              {(orgs.length ? orgs : [org || "Workspace"]).map((item) => (
+                <option key={item} value={item}>
+                  {item}
+                </option>
+              ))}
             </select>
             <label htmlFor="slack-url">Slack webhook URL</label>
-            <input id="slack-url" className="input" name="url" type="url" placeholder="https://hooks.slack.com/services/..." autoComplete="off" />
-            <button type="submit" className="btn btn-primary">Save Slack webhook</button>
+            <input
+              id="slack-url"
+              className="input"
+              name="url"
+              type="url"
+              placeholder="https://hooks.slack.com/services/..."
+              autoComplete="off"
+            />
+            <button type="submit" className="btn btn-primary">
+              Save Slack webhook
+            </button>
           </form>
         </div>
         {!session.oauth_required ? (
           <div className="card settings-card">
-            <h2><RotateCcw size={16} aria-hidden="true" />Sample data</h2>
+            <h2>
+              <RotateCcw size={16} aria-hidden="true" />
+              Sample data
+            </h2>
             <p>Reset the local sample repositories used for exploring this workspace.</p>
-            <p style={{ marginTop: 12 }}><button type="button" className="btn" onClick={() => void resetSample()}>Reset sample data</button></p>
+            <p style={{ marginTop: 12 }}>
+              <button type="button" className="btn" onClick={() => void resetSample()}>
+                Reset sample data
+              </button>
+            </p>
           </div>
         ) : null}
-        {error ? <p className="add-error" role="alert">{error}</p> : null}
+        {error ? (
+          <p className="add-error" role="alert">
+            {error}
+          </p>
+        ) : null}
         {note ? <p className="muted">{note}</p> : null}
       </div>
     </>

@@ -22,9 +22,25 @@ export function RepoHeader({
   const confirmed = confirmedSavings(dash, rv.repository.id);
 
   const tabs = [
-    { key: "issues" as const, label: "Issues", href: repoHref(rv.repository.full_name), icon: ListTodo, count: open },
-    { key: "savings" as const, label: "Savings", href: repoHref(rv.repository.full_name, "/savings"), icon: CircleDollarSign },
-    { key: "cache" as const, label: "Cache", href: repoHref(rv.repository.full_name, "/cache"), icon: Database },
+    {
+      key: "issues" as const,
+      label: "Issues",
+      href: repoHref(rv.repository.full_name),
+      icon: ListTodo,
+      count: open,
+    },
+    {
+      key: "savings" as const,
+      label: "Savings",
+      href: repoHref(rv.repository.full_name, "/savings"),
+      icon: CircleDollarSign,
+    },
+    {
+      key: "cache" as const,
+      label: "Cache",
+      href: repoHref(rv.repository.full_name, "/cache"),
+      icon: Database,
+    },
   ];
 
   return (
@@ -39,11 +55,24 @@ export function RepoHeader({
         {rv.is_sample ? <span className="chip">Sample</span> : null}
       </div>
       <div className="meta-line">
-        <span><strong>{open}</strong> {open === 1 ? "open issue" : "open issues"}</span>
-        <span><strong>{money(possible)}</strong> possible savings / mo</span>
-        <span><strong>{money(confirmed)}</strong> confirmed / mo</span>
+        {rv.workflow_count != null && (
+          <span>
+            <strong>{rv.workflow_count}</strong> {rv.workflow_count === 1 ? "workflow" : "workflows"}
+          </span>
+        )}
+        <span>
+          <strong>{open}</strong> {open === 1 ? "open issue" : "open issues"}
+        </span>
+        <span>
+          <strong>{money(possible)}</strong> possible savings / mo
+        </span>
+        <span>
+          <strong>{money(confirmed)}</strong> measured / mo
+        </span>
       </div>
-      {rv.is_sample ? <p className="sample-note">Pull request steps on this sample repository are simulated locally.</p> : null}
+      {rv.is_sample ? (
+        <p className="sample-note">Pull request steps on this sample repository are simulated locally.</p>
+      ) : null}
       <nav className="tabs" aria-label="Repository">
         {tabs.map((item) => {
           const Icon = item.icon;

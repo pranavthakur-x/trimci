@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { usePathname } from "next/navigation";
 import { api } from "@/lib/api";
 import type { Dashboard, Session } from "@/lib/types";
 
@@ -21,11 +22,14 @@ const emptySession: Session = {
   login: "",
   orgs: [],
   billing_configured: false,
+  ai_configured: false,
 };
 
 const WorkspaceContext = createContext<WorkspaceState | null>(null);
 
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
+  const path = usePathname();
+  const needsDashboard = path !== "/";
   const [session, setSession] = useState<Session>(emptySession);
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [loading, setLoading] = useState(true);
@@ -43,6 +47,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     try {
       const nextSession = await api<Session>("/api/v1/session");
       setSession(nextSession);
+      if (!needsDashboard) return;
       if (nextSession.oauth_required && !nextSession.signed_in) {
         setDashboard({
           realized_monthly_usd: 0,
@@ -64,7 +69,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [needsDashboard]);
 
   useEffect(() => {
     void refresh();

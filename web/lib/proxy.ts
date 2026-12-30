@@ -3,6 +3,16 @@ import { NextRequest, NextResponse } from "next/server";
 const API = process.env.TRIMCI_API_URL || "http://127.0.0.1:8080";
 
 export async function proxyToAPI(req: NextRequest, destPath: string) {
+  if (!["GET", "HEAD"].includes(req.method)) {
+    const origin = req.headers.get("origin");
+    const site = req.headers.get("sec-fetch-site");
+    if (
+      (site && site !== "same-origin" && site !== "none") ||
+      (origin && new URL(req.url).protocol + "//" + req.headers.get("host") !== origin)
+    ) {
+      return NextResponse.json({ message: "Cross-origin request rejected." }, { status: 403 });
+    }
+  }
   const target = new URL(destPath + req.nextUrl.search, API);
   const headers = new Headers();
   const cookie = req.headers.get("cookie");

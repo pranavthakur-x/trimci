@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/binary"
@@ -56,11 +55,15 @@ type Server struct {
 	tmpl          *template.Template
 	mux           *http.ServeMux
 	ipLimiter     *guard.IPRateLimiter
+	aiLimiter     *guard.IPRateLimiter
 	fallbackStore store.Store
 }
 
 // NewServer constructs and wires all routes and Stripe-grade canonical logging middlewares.
 func NewServer(cfg ServerConfig) (*Server, error) {
+	if (cfg.GitHubClientID == "") != (cfg.GitHubClientSecret == "") || (cfg.GitHubClientID != "" && strings.TrimSpace(cfg.SessionSecret) == "") {
+		return nil, apperr.New(apperr.CodeInvalidInput, "web.NewServer", "GitHub OAuth requires a client ID, client secret and SESSION_SECRET.")
+	}
 	if cfg.Analyzer == nil {
 		cfg.Analyzer = analyzer.NewDefaultEngine()
 	}
@@ -85,6 +88,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		tmpl:          tmpl,
 		mux:           http.NewServeMux(),
 		ipLimiter:     guard.NewIPRateLimiter(rate, burst, 10_000),
+		aiLimiter:     guard.NewIPRateLimiter(1.0/12, 5, 10000),
 		fallbackStore: store.NewMemoryStore(),
 	}
 	s.registerRoutes()
@@ -264,66 +268,6 @@ func (s *Server) handleSettingsScreen(w http.ResponseWriter, _ *http.Request) {
 		ActiveTab:  "settings",
 		SampleYAML: defaultPlaygroundYAML,
 	})
-}
-
-func (s *Server) handleAPIAnalyzeYAML(w http.ResponseWriter, r *http.Request) {
-	if !s.ipLimiter.Allow(guard.ExtractClientIP(r), time.Now().UTC()) {
-		w.Header().Set("Retry-After", "1")
-		writeAppError(w, apperr.New(apperr.CodeRateLimited, "web.handleAPIAnalyzeYAML", "per-IP analyze rate limit exceeded"))
-		return
-	}
-
-	var req struct {
-		Path string `json:"path"`
-		YAML string `json:"yaml"`
-	}
-	raw, rErr := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
-	if rErr != nil || json.Unmarshal(raw, &req) != nil {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAPIAnalyzeYAML", "invalid JSON request body"))
-		return
-	}
-	if strings.TrimSpace(req.Path) == "" {
-		req.Path = ".github/workflows/ci.yml"
-	}
-
-	secretWarnings := guard.ScanHardcodedSecrets([]byte(req.YAML))
-	findings, err := s.analyzeAndPatchRawYAML(r.Context(), req.Path, []byte(req.YAML))
-	if err != nil {
-		writeAppError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"request_id":      obs.RequestID(r.Context()),
-		"findings":        findings,
-		"secret_warnings": secretWarnings,
-	})
-}
-
-func (s *Server) analyzeAndPatchRawYAML(ctx context.Context, path string, rawYAML []byte) ([]domain.Finding, error) {
-	repo := domain.Repository{
-		ID:            1,
-		FullName:      "preview/repo",
-		DefaultBranch: "main",
-		IsPrivate:     true,
-		Config:        domain.DefaultRepoConfig(),
-	}
-	wf := domain.WorkflowFile{Path: path, RawYAML: rawYAML}
-	findings, err := s.cfg.Analyzer.Analyze(ctx, &analyzer.AnalysisInput{
-		Repo:              repo,
-		Workflow:          wf,
-		IncludeBelowFloor: true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	var verified []domain.Finding
-	for _, f := range findings {
-		if pRes, pErr := s.cfg.Patcher.PatchAndVerify(ctx, repo, wf, f); pErr == nil {
-			f.UnifiedDiffPreview = guard.ScrubSecrets(pRes.UnifiedDiff)
-			verified = append(verified, f)
-		}
-	}
-	return verified, nil
 }
 
 // BackfillJobPayload is enqueued when an installation or push webhook arrives.
@@ -508,8 +452,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "workflow_run":
-			if envelope.Action == "completed" {
-				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobSavingsRecompute, instID, map[string]int64{"repo_id": envelope.Repository.ID}, 0)
+			if envelope.Action == "completed" && !ghapp.IsTrimCIBotBranch(envelope.WorkflowRun.HeadBranch) {
+				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobSavingsRecompute, instID, map[string]int64{"repo_id": envelope.Repository.ID, "run_id": envelope.WorkflowRun.ID}, 0)
 			}
 			if envelope.Action == "completed" && ghapp.IsTrimCIBotBranch(envelope.WorkflowRun.HeadBranch) {
 				dur := int(envelope.WorkflowRun.UpdatedAt.Sub(envelope.WorkflowRun.RunStarted).Seconds())

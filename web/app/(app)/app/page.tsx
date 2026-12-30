@@ -1,11 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
-import { CircleDollarSign, FolderGit2, ListTodo, Plus } from "lucide-react";
-import { motion } from "motion/react";
-import { AnimatedMeter, FadeUp, NumberTicker, SpendSavingsChart } from "@/components/MotionPrimitives";
+import { FormEvent, Suspense, useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  ChevronRight,
+  CircleCheck,
+  Clock3,
+  FileSearch,
+  FolderGit2,
+  GitPullRequest,
+  Plus,
+  TrendingDown,
+  X,
+} from "lucide-react";
+import { GitHubMark } from "@/components/Brand";
+import { UsageChart } from "@/components/UsageChart";
 import { useWorkspace } from "@/components/WorkspaceProvider";
 import { api } from "@/lib/api";
 import {
@@ -15,227 +27,379 @@ import {
   openIssueCount,
   possibleSavings,
   repoHref,
-  repoInitial,
   splitRepo,
   workflowFile,
 } from "@/lib/format";
 import type { Dashboard } from "@/lib/types";
 
 export default function OverviewPage() {
+  return (
+    <Suspense>
+      <Overview />
+    </Suspense>
+  );
+}
+
+function Overview() {
   const router = useRouter();
+  const params = useSearchParams();
   const { session, dashboard, loading, error, refresh, setDashboard } = useWorkspace();
   const [slug, setSlug] = useState("");
   const [addError, setAddError] = useState("");
   const [adding, setAdding] = useState(false);
-
-  const repos = useMemo(() => {
-    return [...(dashboard?.repositories || [])].sort((a, b) => {
-      if (!dashboard) return 0;
-      return possibleSavings(dashboard, b.repository.id) - possibleSavings(dashboard, a.repository.id);
-    });
-  }, [dashboard]);
-
-  const totals = useMemo(() => {
-    if (!dashboard) return { open: 0, possible: 0, confirmed: 0 };
-    return repos.reduce(
-      (acc, rv) => {
-        acc.open += openIssueCount(dashboard, rv.repository.id);
-        acc.possible += possibleSavings(dashboard, rv.repository.id);
-        acc.confirmed += confirmedSavings(dashboard, rv.repository.id);
-        return acc;
-      },
-      { open: 0, possible: 0, confirmed: 0 },
-    );
-  }, [dashboard, repos]);
-
-  const openIssues = useMemo(() => {
-    if (!dashboard) return [];
-    const repoById = new Map(dashboard.repositories.map((rv) => [rv.repository.id, rv]));
-    return (dashboard.findings || [])
-      .filter((f) => f.status === "open")
-      .sort((a, b) => Number(b.est_monthly_savings_usd || 0) - Number(a.est_monthly_savings_usd || 0))
-      .map((f) => ({ finding: f, repo: repoById.get(f.repo_id) }));
-  }, [dashboard]);
+  const [group, setGroup] = useState("open");
+  const [samples, setSamples] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (!loading && params.get("add") === "1" && !dialog.current?.open) dialog.current?.showModal();
+  }, [params, loading]);
 
   async function addRepository(e: FormEvent) {
     e.preventDefault();
-    setAddError("");
-    if (!slug.trim()) {
-      setAddError("Enter a repository as owner/repo.");
+    const repo = slug
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, "")
+      .replace(/\/+$/, "")
+      .replace(/\.git$/i, "");
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+      setAddError("Enter owner/repo or a GitHub repository URL.");
       return;
     }
     setAdding(true);
+    setAddError("");
     try {
       const dash = await api<Dashboard>("/api/v1/audit-github", {
         method: "POST",
-        body: JSON.stringify({ repo: slug.trim() }),
+        body: JSON.stringify({ repo }),
       });
       setDashboard(dash);
-      const added = (dash.repositories || []).find((rv) => rv.repository.full_name.toLowerCase() === slug.trim().toLowerCase());
+      const added = dash.repositories.find(
+        (rv) => rv.repository.full_name.toLowerCase() === repo.toLowerCase(),
+      );
       if (added) router.push(repoHref(added.repository.full_name));
+      else {
+        setSamples(false);
+        dialog.current?.close();
+      }
     } catch (err) {
-      setAddError(err instanceof Error ? err.message : "Could not add that repository");
+      setAddError(err instanceof Error ? err.message : "The scan failed. Try again.");
     } finally {
       setAdding(false);
     }
   }
 
-  if (session.oauth_required && !session.signed_in) {
+  if (session.oauth_required && !session.signed_in)
     return (
-      <>
-        <header className="page-bar"><h1>Sign in</h1></header>
-        <div className="page-body">
-          <div className="card empty-state">
-            <h2>Sign in with GitHub</h2>
-            <p>Sign in to see the repositories for your account and organizations.</p>
-            {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-            <p style={{ marginTop: 12 }}><a className="btn btn-primary" href="/auth/github">Sign in with GitHub</a></p>
-          </div>
+      <div className="page-body">
+        <div className="card empty-state">
+          <h2>Your workspace</h2>
+          <p>Sign in to review repositories from your GitHub account and organizations.</p>
+          <Link className="btn btn-primary" prefetch={false} href="/auth/github">
+            <GitHubMark size={16} /> Sign in with GitHub
+          </Link>
         </div>
-      </>
+      </div>
     );
-  }
 
+  const all = dashboard?.repositories || [];
+  const hasLive = all.some((rv) => !rv.is_sample);
+  const hasSamples = all.some((rv) => rv.is_sample);
+  const sampleMode = hasSamples && (!hasLive || samples);
+  const repos = all
+    .filter((rv) => rv.is_sample === sampleMode)
+    .sort(
+      (a, b) => possibleSavings(dashboard!, b.repository.id) - possibleSavings(dashboard!, a.repository.id),
+    );
+  const repoMap = new Map(repos.map((rv) => [rv.repository.id, rv]));
+  const findings = (dashboard?.findings || [])
+    .filter((f) => repoMap.has(f.repo_id))
+    .sort((a, b) => b.est_monthly_savings_usd - a.est_monthly_savings_usd);
+  const opportunities = findings.filter((f) => f.status === group);
+  const potential = repos.reduce((sum, rv) => sum + possibleSavings(dashboard!, rv.repository.id), 0);
+  const measured = repos.reduce((sum, rv) => sum + confirmedSavings(dashboard!, rv.repository.id), 0);
+  const open = findings.filter((f) => f.status === "open").length;
+  const priced = findings.some(
+    (f) => f.est_monthly_savings_usd > 0 && ["open", "pr_created"].includes(f.status),
+  );
+  const measuredCount = dashboard?.realized_savings?.filter((r) => repoMap.has(r.repo_id)).length || 0;
+  const metrics = [
+    {
+      title: "Potential savings",
+      value: priced ? money(potential) : "—",
+      unit: priced ? "/mo" : "",
+      icon: TrendingDown,
+      note: priced ? "Open estimates may overlap" : "No priced findings yet",
+    },
+    {
+      title: "Measured savings",
+      value: measuredCount ? money(measured) : "—",
+      unit: measuredCount ? "/mo" : "",
+      icon: CircleCheck,
+      note: measuredCount ? "Based on post-merge samples" : "Awaiting post-merge samples",
+    },
+    {
+      title: "Open findings",
+      value: open,
+      unit: "",
+      icon: FileSearch,
+      note: `Across ${repos.length} repositor${repos.length === 1 ? "y" : "ies"}`,
+    },
+  ];
   return (
     <>
       <header className="page-bar">
         <div className="page-bar-row">
           <div>
-            <div className="kicker">Workspace</div>
-            <h1>Overview</h1>
-            <p className="summary">Open issues, possible savings, and cache pressure across this workspace.</p>
+            <div className="page-title">
+              <h1>Overview</h1>
+              {hasSamples && hasLive ? (
+                <select
+                  className="view-select"
+                  aria-label="Workspace data"
+                  value={sampleMode ? "sample" : "live"}
+                  onChange={(e) => setSamples(e.target.value === "sample")}
+                >
+                  <option value="live">My repositories</option>
+                  <option value="sample">Sample data</option>
+                </select>
+              ) : sampleMode ? (
+                <span className="sample-badge">Sample data</span>
+              ) : null}
+            </div>
+            <p className="summary">
+              {sampleMode
+                ? "Explore two example repositories. All runs and pull requests here are simulated."
+                : "Review recent runner usage and prioritize workflow changes."}
+            </p>
           </div>
-          <form className="add-form" onSubmit={(e) => void addRepository(e)}>
-            <label className="sr-only" htmlFor="add-repo-input">Repository</label>
-            <input id="add-repo-input" className="input" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="owner/repo" autoComplete="off" />
-            <button className="btn btn-primary" type="submit" disabled={adding}>
-              <Plus size={15} aria-hidden="true" />
-              {adding ? "Adding…" : "Add repository"}
+          <div className="actions">
+            <Link href="/audit" className="btn">
+              <FileSearch size={15} /> Review YAML
+            </Link>
+            <button className="btn btn-primary" type="button" onClick={() => dialog.current?.showModal()}>
+              <Plus size={16} />
+              Scan repository
             </button>
-          </form>
+          </div>
         </div>
-        {addError ? <p className="add-error" role="alert">{addError}</p> : null}
       </header>
       <div className="page-body">
-        {loading ? <p className="muted">Loading…</p> : null}
-        {error ? (
+        {loading ? (
+          <p className="muted" role="status">
+            Loading your workspace…
+          </p>
+        ) : error ? (
           <div className="card empty-state">
-            <h2>Could not load repositories</h2>
-            <p>The workspace list did not load. Try again.</p>
-            <p style={{ marginTop: 12 }}><button className="btn btn-primary" type="button" onClick={() => void refresh()}>Retry</button></p>
+            <h2>Workspace unavailable</h2>
+            <p>{error}</p>
+            <button type="button" className="btn" onClick={() => void refresh()}>
+              Retry
+            </button>
           </div>
-        ) : null}
-        {!loading && !error && !repos.length ? (
+        ) : !repos.length ? (
           <div className="card empty-state">
-            <h2>Add your first repository</h2>
-            <p>Enter a GitHub repository as owner/repo. TrimCI reads its workflows and lists changes that lower the cost.</p>
+            <h2>Review your first workflow</h2>
+            <p>Scan a public GitHub repository or paste your Actions YAML for a read-only check.</p>
+            <Link className="btn btn-primary" href="/audit">
+              Try a workflow <ArrowRight size={15} />
+            </Link>
           </div>
-        ) : null}
-        {!loading && !error && dashboard && repos.length ? (
+        ) : (
           <>
             <div className="spend-hero">
-              <FadeUp className="card spend-card primary" delay={0}>
-                <div className="metric-top">
-                  <div className="metric-label">Possible savings</div>
-                  <span className="metric-icon"><CircleDollarSign size={15} aria-hidden="true" /></span>
+              {metrics.map(({ title, value, unit, icon: Icon, note }) => (
+                <div className="card spend-card" key={title}>
+                  <div className="metric-top">
+                    <div className="metric-label">{title}</div>
+                    <span className="metric-icon">
+                      <Icon size={17} />
+                    </span>
+                  </div>
+                  <div className="metric-value">
+                    {value}
+                    <small>{unit}</small>
+                  </div>
+                  <p className="metric-note">{note}</p>
                 </div>
-                <div className="metric-value">
-                  <NumberTicker value={totals.possible} prefix="$" decimals={2} />
-                </div>
-                <div className="metric-note">Per month, if the open changes are applied</div>
-              </FadeUp>
-              <FadeUp className="card spend-card" delay={0.05}>
-                <div className="metric-top">
-                  <div className="metric-label">Confirmed savings</div>
-                  <span className="metric-icon"><CircleDollarSign size={15} aria-hidden="true" /></span>
-                </div>
-                <div className="metric-value">
-                  <NumberTicker value={totals.confirmed} prefix="$" decimals={2} />
-                </div>
-                <div className="metric-note">Measured 14 days post-merge</div>
-              </FadeUp>
-              <FadeUp className="card spend-card" delay={0.1}>
-                <div className="metric-top">
-                  <div className="metric-label">Open issues</div>
-                  <span className="metric-icon"><ListTodo size={15} aria-hidden="true" /></span>
-                </div>
-                <div className="metric-value">
-                  <NumberTicker value={totals.open} />
-                </div>
-                <div className="metric-note">{repos.length} {repos.length === 1 ? "repository" : "repositories"} in this workspace</div>
-              </FadeUp>
+              ))}
             </div>
-
-            <FadeUp delay={0.12}>
-              <SpendSavingsChart confirmedMonthly={totals.confirmed} possibleMonthly={totals.possible} />
-            </FadeUp>
-
             <div className="workspace-grid">
-              <section className="card issue-list">
+              <UsageChart repos={repos} />
+              <section className="card repo-stack">
                 <div className="section-head">
-                  <h2><ListTodo size={15} aria-hidden="true" />Open issues</h2>
-                  <span>{openIssues.length} waiting</span>
-                </div>
-                {openIssues.length ? openIssues.map(({ finding, repo }, idx) => {
-                  if (!repo) return null;
-                  const { name } = splitRepo(repo.repository.full_name);
-                  return (
-                    <motion.div
-                      key={finding.id}
-                      initial={{ opacity: 0.9, y: 4 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.2, delay: Math.min(idx * 0.02, 0.12) }}
-                    >
-                      <Link className="issue-row" href={repoHref(repo.repository.full_name, `/issues/${encodeURIComponent(finding.id)}`)}>
-                        <span className="status-dot status-open" aria-hidden="true" />
-                        <div>
-                          <div className="issue-title">{displayTitle(finding)}</div>
-                          <div className="issue-file">{name} · {workflowFile(finding.workflow_path)}{repo.is_sample ? " · Sample" : ""}</div>
-                        </div>
-                        <div className={`issue-save${Number(finding.est_monthly_savings_usd || 0) === 0 ? " is-zero" : ""}`}>
-                          {money(finding.est_monthly_savings_usd)}
-                        </div>
-                      </Link>
-                    </motion.div>
-                  );
-                }) : (
-                  <div className="empty-inline">No open issues in this workspace.</div>
-                )}
-              </section>
-              <aside className="card repo-stack">
-                <div className="section-head">
-                  <h2><FolderGit2 size={15} aria-hidden="true" />Repositories</h2>
+                  <h2>
+                    <FolderGit2 size={16} />
+                    Repositories
+                  </h2>
                   <span>{repos.length}</span>
                 </div>
                 {repos.map((rv) => {
                   const { owner, name } = splitRepo(rv.repository.full_name);
-                  const cache = Number(rv.cache_active_gb || 0).toFixed(1);
-                  const pct = Math.max(0, Math.min(100, Number(rv.cache_usage_pct || 0)));
                   return (
-                    <Link key={rv.repository.id} className="repo-tile" href={repoHref(rv.repository.full_name)}>
+                    <Link
+                      key={rv.repository.id}
+                      className="repo-tile"
+                      href={repoHref(rv.repository.full_name)}
+                    >
                       <div className="repo-id">
-                        <span className="repo-avatar" aria-hidden="true">{repoInitial(name)}</span>
-                        <div>
-                          <div className="repo-name-row">
-                            <span className="repo-name">{name}</span>
-                            {rv.is_sample ? <span className="chip">Sample</span> : null}
+                        <span className="repo-avatar">
+                          <GitHubMark size={18} />
+                        </span>
+                        <div className="repo-details">
+                          <div className="repo-name">{name}</div>
+                          <div className="repo-owner">
+                            {owner} · {openIssueCount(dashboard!, rv.repository.id)} open
                           </div>
-                          <div className="repo-owner">{owner} · {openIssueCount(dashboard, rv.repository.id)} open</div>
                         </div>
                       </div>
                       <div className="repo-side">
-                        <div className="repo-save">{money(possibleSavings(dashboard, rv.repository.id))}</div>
-                        <div className="cache-label">{cache} / 10 GB</div>
-                        <AnimatedMeter pct={pct} warn={rv.near_ten_gb_cliff} />
+                        <div className="repo-save">
+                          {rv.workflow_count === 0 ? (
+                            "No workflows"
+                          ) : possibleSavings(dashboard!, rv.repository.id) > 0 ? (
+                            <>
+                              {money(possibleSavings(dashboard!, rv.repository.id))}
+                              <small>/mo</small>
+                            </>
+                          ) : (
+                            "Unpriced"
+                          )}
+                        </div>
+                        <span className={rv.near_ten_gb_cliff ? "cache-label warn-text" : "cache-label"}>
+                          {rv.cache_entry_count
+                            ? `${rv.cache_active_gb.toFixed(1)} GB cached`
+                            : "No cache data"}
+                        </span>
                       </div>
                     </Link>
                   );
                 })}
-              </aside>
+                <button type="button" className="scan-inline" onClick={() => dialog.current?.showModal()}>
+                  Scan a repository <ArrowUpRight size={15} />
+                </button>
+              </section>
             </div>
+            <section className="card issue-list priority">
+              <div className="section-head">
+                <h2>
+                  Findings<span className="count-chip">{opportunities.length}</span>
+                </h2>
+                <div className="segment">
+                  {[
+                    ["open", "Open"],
+                    ["pr_created", "In review"],
+                    ["snoozed", "Later"],
+                    ["resolved", "Resolved"],
+                  ].map(([id, label]) => (
+                    <button type="button" key={id} aria-pressed={group === id} onClick={() => setGroup(id)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {opportunities.length === 0 ? (
+                <div className="empty-inline">No findings in this view.</div>
+              ) : (
+                opportunities.map((f) => {
+                  const repo = repoMap.get(f.repo_id)!.repository;
+                  const Icon =
+                    group === "pr_created"
+                      ? GitPullRequest
+                      : group === "snoozed"
+                        ? Clock3
+                        : group === "resolved"
+                          ? CircleCheck
+                          : TrendingDown;
+                  return (
+                    <Link
+                      key={f.id}
+                      className="priority-row"
+                      href={repoHref(repo.full_name, `/issues/${encodeURIComponent(f.id)}`)}
+                    >
+                      <span className="priority-icon">
+                        <Icon size={17} />
+                      </span>
+                      <div>
+                        <div className="issue-title">{displayTitle(f)}</div>
+                        <div className="issue-file">
+                          {splitRepo(repo.full_name).name} · {workflowFile(f.workflow_path)}
+                          {f.job_id ? ` / ${f.job_id}` : ""}
+                        </div>
+                      </div>
+                      <span className="evidence-label">
+                        {f.evidence?.sampled_runs_count
+                          ? `${f.evidence.sampled_runs_count} samples`
+                          : "Static check"}
+                      </span>
+                      <strong className="issue-save">
+                        {f.est_monthly_savings_usd > 0
+                          ? `${money(f.est_monthly_savings_usd)}/mo`
+                          : f.est_monthly_mins_saved > 0
+                            ? `${f.est_monthly_mins_saved} min/mo`
+                            : "Unpriced"}
+                      </strong>
+                      <ChevronRight size={16} />
+                    </Link>
+                  );
+                })
+              )}
+            </section>
           </>
-        ) : null}
+        )}
       </div>
+      <dialog
+        className="add-repo-dialog"
+        ref={dialog}
+        aria-labelledby="scan-heading"
+        onClose={() => {
+          if (params.has("add")) router.replace("/app");
+        }}
+        onCancel={(e) => {
+          if (adding) e.preventDefault();
+        }}
+      >
+        <form onSubmit={addRepository}>
+          <div className="dialog-title">
+            <h2 id="scan-heading">Scan a repository</h2>
+            <button
+              type="button"
+              disabled={adding}
+              aria-label="Close"
+              onClick={() => dialog.current?.close()}
+            >
+              <X size={18} />
+            </button>
+          </div>
+          <p>
+            Read workflows and recent runs from a public GitHub repository
+            {session.oauth_required ? " you own or administer" : ""}. This scan makes no changes on GitHub.
+          </p>
+          <label htmlFor="repo-name">Repository name or URL</label>
+          <input
+            autoFocus
+            className="input"
+            id="repo-name"
+            value={slug}
+            onChange={(e) => setSlug(e.target.value)}
+            placeholder="owner/repository"
+            required
+            autoComplete="off"
+            disabled={adding}
+          />
+          {addError && (
+            <p className="add-error" role="alert">
+              {addError}
+            </p>
+          )}
+          <button className="btn btn-primary" disabled={adding}>
+            <GitHubMark size={16} />
+            {adding ? "Reading workflows and runs…" : "Scan repository"}
+          </button>
+          <Link className="muted" href="/audit">
+            Or paste a private workflow <ArrowRight size={14} />
+          </Link>
+        </form>
+      </dialog>
     </>
   );
 }

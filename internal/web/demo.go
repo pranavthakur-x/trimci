@@ -20,6 +20,7 @@ import (
 	"github.com/trimci/trimci/internal/ledger"
 	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/probe"
+	"github.com/trimci/trimci/internal/ratelimit"
 	"github.com/trimci/trimci/internal/store"
 )
 
@@ -87,8 +88,38 @@ func sampleWindowSavings(estimateUSD float64) (baseline, post float64, runs int,
 	return baseline, post, runs, monthly
 }
 
+type usageDay struct {
+	Date     string  `json:"date"`
+	JobCount int     `json:"job_count"`
+	Minutes  int     `json:"minutes"`
+	Cost     float64 `json:"cost"`
+}
+
+func recentUsage(now time.Time, jobs []domain.WorkflowJob) []usageDay {
+	start := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -13)
+	days := make([]usageDay, 14)
+	for i := range days {
+		days[i].Date = start.AddDate(0, 0, i).Format(time.DateOnly)
+	}
+	for _, job := range jobs {
+		if job.StartedAt.Before(start) || job.StartedAt.After(now) || job.BilledMinutes <= 0 {
+			continue
+		}
+		day := &days[int(job.StartedAt.Sub(start).Hours()/24)]
+		day.JobCount++
+		day.Minutes += job.BilledMinutes
+		day.Cost += job.EstimatedCostUSD
+	}
+	for i := range days {
+		days[i].Cost = math.Round(days[i].Cost*1000) / 1000
+	}
+	return days
+}
+
 // repoSnapshotView enriches a Repository with its latest 10 GB cache cliff telemetry for the UI.
 type repoSnapshotView struct {
+	WorkflowCount   *int              `json:"workflow_count,omitempty"`
+	Usage           []usageDay        `json:"usage"`
 	Repository      domain.Repository `json:"repository"`
 	CacheActiveGB   float64           `json:"cache_active_gb"`
 	CacheUsagePct   float64           `json:"cache_usage_pct"`
@@ -146,17 +177,21 @@ func (s *Server) buildDashboardSnapshot(r *http.Request) dashboardResponse {
 	repos = filtered
 	resp.RepoCount = len(repos)
 	const tenGB = 10.0 * 1024 * 1024 * 1024
-	var totalEvictedGB float64
+	now := time.Now().UTC()
 	for _, r := range repos {
 		rv := repoSnapshotView{Repository: r, IsSample: isSampleRepository(r)}
+		if files, err := st.ListWorkflowFiles(ctx, r.ID); err == nil {
+			count := len(files)
+			rv.WorkflowCount = &count
+		}
+		if jobs, err := st.ListWorkflowJobs(ctx, r.ID, now.AddDate(0, 0, -14)); err == nil {
+			rv.Usage = recentUsage(now, jobs)
+		}
 		if snap, ok, _ := st.LatestCacheSnapshot(ctx, r.ID); ok {
 			rv.CacheActiveGB = math.Round((float64(snap.ActiveSizeBytes)/(1024*1024*1024))*100) / 100
 			rv.CacheUsagePct = math.Min(100, math.Round((float64(snap.ActiveSizeBytes)/tenGB)*1000)/10)
 			rv.CacheEntryCount = snap.ActiveCount
 			rv.NearTenGBCliff = snap.NearTenGBCliff()
-			if rv.NearTenGBCliff {
-				totalEvictedGB += 2.4
-			}
 		}
 		resp.Repositories = append(resp.Repositories, rv)
 	}
@@ -203,20 +238,15 @@ func (s *Server) buildDashboardSnapshot(r *http.Request) dashboardResponse {
 	}
 	resp.RealizedMonthlyUSD = math.Round(resp.RealizedMonthlyUSD*100) / 100
 
-	orgName := "acme-eng"
 	if len(repos) > 0 {
-		if parts := strings.SplitN(repos[0].FullName, "/", 2); len(parts) == 2 && parts[0] != "" {
-			orgName = parts[0]
+		login := strings.SplitN(repos[0].FullName, "/", 2)[0]
+		org, _ := st.GetOrganizationByLogin(ctx, login)
+		if !org.Plan.IsValid() {
+			org.Plan = domain.PlanFree
 		}
+		rows, _ := ledger.OrganizationSavings(ctx, st, login)
+		resp.SlackDigestPreview = ledger.RenderSlackMonthlyDigest(login, org.Plan, 0, rows, 0, 0)
 	}
-	resp.SlackDigestPreview = ledger.RenderSlackMonthlyDigest(
-		orgName,
-		domain.PlanPro,
-		99.0,
-		resp.RealizedSavings,
-		max(1, resp.MergedPRCount+1),
-		math.Max(1.85, totalEvictedGB),
-	)
 	return resp
 }
 
@@ -382,15 +412,15 @@ jobs:
 		// Synthesize 14-day runtime telemetry runs & jobs so counterfactual savings reflect realistic team traffic!
 		var runs []domain.WorkflowRun
 		var jobs []domain.WorkflowJob
-		tBase := now.Add(-7 * 24 * time.Hour)
+		tBase := now.Add(-13 * 24 * time.Hour)
 		runnerLabel := "macos-latest"
 		rate := 0.062
 		if sr.repo.ID == 102 {
 			runnerLabel = "ubuntu-latest-8-cores"
 			rate = 0.022
 		}
-		for i := 0; i < 24; i++ {
-			tRun := tBase.Add(time.Duration(i*5) * time.Hour)
+		for i := 0; i < 42; i++ {
+			tRun := tBase.Add(time.Duration(i*7) * time.Hour)
 			runID := sr.repo.ID*1000 + int64(i+1)
 			ev := "pull_request"
 			if i%4 == 0 {
@@ -399,7 +429,7 @@ jobs:
 			// Simulate superseded overlapping runs on same PR so CONCURRENCY_CANCEL computes true overlap waste!
 			prNum := 40 + (i / 3)
 			if i%3 == 1 {
-				tRun = tBase.Add(time.Duration((i-1)*5)*time.Hour + 90*time.Second)
+				tRun = tBase.Add(time.Duration((i-1)*7)*time.Hour + 90*time.Second)
 			}
 			changed := []string{"src/app.tsx"}
 			if i%5 == 0 {
@@ -608,7 +638,7 @@ func (s *Server) handleAPIFindingAction(w http.ResponseWriter, r *http.Request) 
 	}
 
 	repo, repoErr := st.GetRepository(ctx, f.RepoID)
-	if repoErr == nil && s.oauthEnabled() && !s.canSeeOwner(user, repo.FullName) {
+	if repoErr != nil || (!repo.IsEnabled && !isSampleRepository(repo)) || (s.oauthEnabled() && !s.canSeeOwner(user, repo.FullName)) {
 		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAPIFindingAction", "you cannot change that repository"))
 		return
 	}
@@ -742,7 +772,7 @@ func (s *Server) handleAPIAuditGitHub(w http.ResponseWriter, r *http.Request) {
 	}
 	slug := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(req.Repo, "https://github.com/"), "http://github.com/"))
 	slug = strings.Trim(slug, "/")
-	if !reValidOwnerRepo.MatchString(slug) {
+	if !reValidOwnerRepo.MatchString(slug) || strings.Contains(slug, "..") || strings.HasPrefix(slug, "./") || strings.HasSuffix(slug, "/.") {
 		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAPIAuditGitHub", "expected GitHub repository as owner/repo (e.g. cli/cli)"))
 		return
 	}
@@ -752,13 +782,15 @@ func (s *Server) handleAPIAuditGitHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.oauthEnabled() && !s.canSeeOwner(user, slug) {
-		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAPIAuditGitHub", "you cannot add that repository"))
+		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAPIAuditGitHub", "Choose a repository you own or one in an organization you administer."))
 		return
 	}
 	scanCtx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
 	defer cancel()
 
+	// Interactive scans share the smaller unauthenticated GitHub quota.
 	gw := ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{
+		RateLimiter:   ratelimit.NewTracker(8),
 		PersonalToken: strings.TrimSpace(req.Token),
 	})
 	orch := ghapp.NewOrchestrator(s.activeStore(), gw, s.cfg.Analyzer, s.cfg.Patcher, nil)
@@ -772,15 +804,20 @@ func (s *Server) handleAPIAuditGitHub(w http.ResponseWriter, r *http.Request) {
 
 // handleAPIFirewallEvaluate runs Shift-Left PR Cost Guardrail (`firewall.EvaluateWorkflowPRDiff`) interactively.
 func (s *Server) handleAPIFirewallEvaluate(w http.ResponseWriter, r *http.Request) {
+	if !guard.VerifySameOriginBrowserPOST(r) {
+		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.compare", "Cross-origin request rejected."))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	if !s.ipLimiter.Allow(guard.ExtractClientIP(r), time.Now().UTC()) {
 		w.Header().Set("Retry-After", "1")
 		writeAppError(w, apperr.New(apperr.CodeRateLimited, "web.handleAPIFirewallEvaluate", "per-IP rate limit exceeded"))
 		return
 	}
 	var req struct {
-		BeforeYAML  string  `json:"before_yaml"`
-		AfterYAML   string  `json:"after_yaml"`
-		MonthlyRuns float64 `json:"monthly_runs"`
+		BeforeYAML string `json:"before_yaml"`
+		AfterYAML  string `json:"after_yaml"`
+		firewall.Scenario
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
 	if err != nil || json.Unmarshal(raw, &req) != nil {
@@ -793,7 +830,7 @@ func (s *Server) handleAPIFirewallEvaluate(w http.ResponseWriter, r *http.Reques
 		IsPrivate: true,
 		Config:    domain.DefaultRepoConfig(),
 	}
-	rep, gErr := firewall.EvaluateWorkflowPRDiff(r.Context(), repo, ".github/workflows/ci.yml", []byte(req.BeforeYAML), []byte(req.AfterYAML), req.MonthlyRuns)
+	rep, gErr := firewall.Compare(r.Context(), repo, ".github/workflows/ci.yml", []byte(req.BeforeYAML), []byte(req.AfterYAML), req.Scenario)
 	if gErr != nil {
 		writeAppError(w, gErr)
 		return

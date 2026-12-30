@@ -71,7 +71,8 @@ func ComputePostMergeRealizedSavings(
 	winEnd := winStart.Add(time.Duration(windowDays) * 24 * time.Hour)
 
 	return domain.RealizedSavings{
-		ID:                  obs.NewID("sav"),
+		// A stable primary key prevents two workers recording the same observation.
+		ID:                  "sav_" + pr.ID,
 		PRID:                pr.ID,
 		RepoID:              pr.RepoID,
 		BaselineCostPerRun:  roundMillicents(baselinePerRun),
@@ -227,4 +228,33 @@ func SendSlackDigest(ctx context.Context, webhookURL, message string, customClie
 		return apperr.New(apperr.CodeInternal, op, fmt.Sprintf("Slack webhook returned HTTP %d", resp.StatusCode))
 	}
 	return nil
+}
+
+// OrganizationSavings filters shared storage before constructing an external digest.
+func OrganizationSavings(ctx context.Context, st interface {
+	ListRepositories(context.Context) ([]domain.Repository, error)
+	ListRealizedSavings(context.Context) ([]domain.RealizedSavings, error)
+}, login string) ([]domain.RealizedSavings, error) {
+	repos, err := st.ListRepositories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visible := map[int64]bool{}
+	for _, repo := range repos {
+		owner, _, ok := strings.Cut(repo.FullName, "/")
+		if ok && repo.IsEnabled && strings.EqualFold(owner, login) {
+			visible[repo.ID] = true
+		}
+	}
+	all, err := st.ListRealizedSavings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var rows []domain.RealizedSavings
+	for _, rs := range all {
+		if visible[rs.RepoID] {
+			rows = append(rows, rs)
+		}
+	}
+	return rows, nil
 }

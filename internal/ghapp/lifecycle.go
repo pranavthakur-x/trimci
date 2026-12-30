@@ -6,8 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/trimci/trimci/internal/apperr"
+	"github.com/trimci/trimci/internal/assist"
+	"github.com/trimci/trimci/internal/astutil"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/firewall"
+	"github.com/trimci/trimci/internal/guard"
 	"github.com/trimci/trimci/internal/ledger"
 	"github.com/trimci/trimci/internal/obs"
 )
@@ -51,34 +55,66 @@ func (o *Orchestrator) RecomputeRealizedSavings(ctx context.Context, repoID int6
 	if err != nil {
 		return err
 	}
-	existing, _ := o.store.ListRealizedSavings(ctx)
+	var candidates []domain.OptimizationPR
+	for _, pr := range prs {
+		if pr.State == domain.PRStateMerged && pr.MergedAt != nil && pr.WorkflowPath != "" && !time.Now().Before(pr.MergedAt.AddDate(0, 0, ledger.DefaultObservationWindowDays)) {
+			candidates = append(candidates, pr)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	existing, err := o.store.ListRealizedSavings(ctx)
+	if err != nil {
+		return err
+	}
 	seen := make(map[string]bool, len(existing))
 	for _, rs := range existing {
 		seen[rs.PRID] = true
 	}
-	jobs, err := o.store.ListWorkflowJobs(ctx, repoID, time.Time{})
+	var earliest time.Time
+	for _, pr := range candidates {
+		start := pr.MergedAt.AddDate(0, 0, -ledger.DefaultObservationWindowDays)
+		if !seen[pr.ID] && (earliest.IsZero() || start.Before(earliest)) {
+			earliest = start
+		}
+	}
+	if earliest.IsZero() {
+		return nil
+	}
+	runs, err := o.store.ListWorkflowRuns(ctx, repoID, earliest)
 	if err != nil {
 		return err
 	}
-	for _, pr := range prs {
-		if pr.State != domain.PRStateMerged || pr.MergedAt == nil || seen[pr.ID] {
+	byRun := map[int64]domain.WorkflowRun{}
+	for _, r := range runs {
+		if !r.IsForkPR && r.Conclusion == "success" && r.RunAttempt >= byRun[r.ID].RunAttempt {
+			byRun[r.ID] = r
+		}
+	}
+	jobs, err := o.store.ListWorkflowJobs(ctx, repoID, earliest)
+	if err != nil {
+		return err
+	}
+	for _, pr := range candidates {
+		if seen[pr.ID] {
 			continue
 		}
 		var pre, post []domain.WorkflowJob
-		windowEnd := pr.MergedAt.Add(14 * 24 * time.Hour)
+		windowEnd := pr.MergedAt.AddDate(0, 0, ledger.DefaultObservationWindowDays)
+		start := pr.MergedAt.AddDate(0, 0, -ledger.DefaultObservationWindowDays)
 		for _, job := range jobs {
-			if job.WorkflowID != 0 && pr.WorkflowPath != "" {
-				// Keep jobs from the same repository; path matching happens through stored workflow id when present.
-			}
-			if job.StartedAt.Before(*pr.MergedAt) {
-				pre = append(pre, job)
+			r, ok := byRun[job.RunID]
+			if !ok || r.RunAttempt != job.RunAttempt || r.WorkflowPath != pr.WorkflowPath || r.StartedAt.Before(start) || !r.StartedAt.Before(windowEnd) {
 				continue
 			}
-			if !job.StartedAt.After(windowEnd) {
+			if r.StartedAt.Before(*pr.MergedAt) {
+				pre = append(pre, job)
+			} else {
 				post = append(post, job)
 			}
 		}
-		rs, ok := ledger.ComputePostMergeRealizedSavings(ctx, pr, pre, post, 14)
+		rs, ok := ledger.ComputePostMergeRealizedSavings(ctx, pr, pre, post, ledger.DefaultObservationWindowDays)
 		if !ok {
 			continue
 		}
@@ -88,7 +124,7 @@ func (o *Orchestrator) RecomputeRealizedSavings(ctx context.Context, repoID int6
 		if repo, rErr := o.store.GetRepository(ctx, repoID); rErr == nil {
 			if parts := strings.SplitN(repo.FullName, "/", 2); len(parts) == 2 {
 				if org, oErr := o.store.GetOrganizationByLogin(ctx, parts[0]); oErr == nil && strings.TrimSpace(org.SlackWebhookURL) != "" {
-					all, _ := o.store.ListRealizedSavings(ctx)
+					all, _ := ledger.OrganizationSavings(ctx, o.store, org.Login)
 					msg := ledger.RenderSlackMonthlyDigest(org.Login, org.Plan, 0, all, 0, 0)
 					_ = ledger.SendSlackDigest(ctx, org.SlackWebhookURL, msg, nil)
 				}
@@ -98,7 +134,10 @@ func (o *Orchestrator) RecomputeRealizedSavings(ctx context.Context, repoID int6
 	return nil
 }
 
-// HandleWorkflowCostCheck comments on a teammate pull request when a workflow edit raises CI cost.
+// SetReviewer enables optional read-only model inspection at startup. Repositories must also opt in.
+func (o *Orchestrator) SetReviewer(client assist.Client) { o.reviewer = client }
+
+// HandleWorkflowCostCheck combines all workflow changes into a single advisory comment.
 func (o *Orchestrator) HandleWorkflowCostCheck(ctx context.Context, repoID int64, prNumber int, baseRef, headRef string) error {
 	if o.store == nil || o.gh == nil {
 		return nil
@@ -107,7 +146,7 @@ func (o *Orchestrator) HandleWorkflowCostCheck(ctx context.Context, repoID int64
 	if err != nil {
 		return err
 	}
-	if !repo.Config.EnablePRCostGuardrail {
+	if !repo.IsEnabled || repo.Config.Mode == domain.ModeReadOnly || !repo.Config.EnablePRCostGuardrail || headRef == "" {
 		return nil
 	}
 	parts := strings.SplitN(repo.FullName, "/", 2)
@@ -121,26 +160,70 @@ func (o *Orchestrator) HandleWorkflowCostCheck(ctx context.Context, repoID int64
 	if baseRef == "" {
 		baseRef = repo.DefaultBranch
 	}
+	var sections []string
+	aiBudget := 3
 	for _, path := range files {
-		if !strings.HasPrefix(path, ".github/workflows/") {
+		if !strings.HasPrefix(path, ".github/workflows/") || (!strings.HasSuffix(path, ".yml") && !strings.HasSuffix(path, ".yaml")) || repo.Config.IsWorkflowIgnored(path) {
 			continue
 		}
-		before, _ := o.gh.FetchFileAtRef(ctx, repo.InstallationID, parts[0], parts[1], path, baseRef)
+		before, bErr := o.gh.FetchFileAtRef(ctx, repo.InstallationID, parts[0], parts[1], path, baseRef)
+		if bErr != nil && !apperr.IsCode(bErr, apperr.CodeNotFound) {
+			return bErr
+		}
 		after, aErr := o.gh.FetchFileAtRef(ctx, repo.InstallationID, parts[0], parts[1], path, headRef)
-		if aErr != nil || len(after) == 0 {
+		if aErr != nil {
+			if apperr.IsCode(aErr, apperr.CodeNotFound) {
+				continue
+			}
+			return aErr
+		}
+		if len(after) == 0 {
 			continue
 		}
 		rep, gErr := firewall.EvaluateWorkflowPRDiff(ctx, repo, path, before, after, 150)
-		if gErr != nil || !rep.HasCostIncrease {
+		if gErr != nil {
 			continue
 		}
 		comment := rep.MarkdownComment
-		if strings.TrimSpace(comment) == "" {
-			comment = fmt.Sprintf("This pull request raises estimated CI cost for `%s` by about $%.2f per month.", path, rep.MonthlyDeltaUSD)
+		if aiBudget > 0 && repo.Config.EnableAIReview && o.reviewer.Enabled() && len(guard.ScanHardcodedSecrets(after)) == 0 && len(guard.ScanHardcodedSecrets(before)) == 0 {
+			aiBudget--
+			review := o.reviewChange(ctx, path, before, after)
+			if review != "" {
+				comment += "\n" + review
+			}
 		}
-		return o.gh.CreatePRComment(ctx, repo.InstallationID, parts[0], parts[1], prNumber, comment)
+		if strings.TrimSpace(comment) != "" {
+			sections = append(sections, strings.TrimSpace(comment))
+		}
 	}
-	return nil
+	if len(sections) == 0 {
+		return nil
+	}
+	return o.gh.CreatePRComment(ctx, repo.InstallationID, parts[0], parts[1], prNumber, guard.ScrubSecretsAndPII(strings.Join(sections, "\n\n")))
+}
+
+func (o *Orchestrator) reviewChange(ctx context.Context, path string, before, after []byte) string {
+	pw, err := firewall.ParseScenarioWorkflow(ctx, path, after)
+	if err != nil {
+		return ""
+	}
+	var original *astutil.ParsedWorkflow
+	if len(before) > 0 {
+		original, err = firewall.ParseScenarioWorkflow(ctx, path, before)
+		if err != nil {
+			return ""
+		}
+	}
+	result, err := o.reviewer.ReviewWorkflow(ctx, pw, original, nil)
+	if err != nil || len(result.Notes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "### TrimCI · AI review of `%s`\n", strings.NewReplacer("`", "", "\n", " ", "\r", " ").Replace(path))
+	for _, n := range result.Notes {
+		fmt.Fprintf(&b, "\n- `%s` (line %d) — **%s**. %s Check: %s\n", n.Job, n.Line, n.Title, n.Reason, n.Check)
+	}
+	return b.String()
 }
 
 // DisableInstallation marks an installation suspended and hides its repositories.

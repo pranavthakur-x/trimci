@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/trimci/trimci/internal/apperr"
 	"github.com/trimci/trimci/internal/assist"
@@ -49,8 +50,12 @@ func (s *Server) handleFindingQuestion(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	repo, rErr := s.activeStore().GetRepository(r.Context(), finding.RepoID)
-	if rErr != nil || (s.oauthEnabled() && !s.canSeeOwner(user, repo.FullName)) {
+	if rErr != nil || !repo.IsEnabled || (s.oauthEnabled() && !s.canSeeOwner(user, repo.FullName)) {
 		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleFindingQuestion", "you cannot view that repository"))
+		return
+	}
+	if s.assistClient().Enabled() && !s.aiLimiter.Allow(user.Login, time.Now()) {
+		writeAppError(w, apperr.New(apperr.CodeRateLimited, "web.handleFindingQuestion", "AI request limit reached. Try again in a minute."))
 		return
 	}
 	var answer string
@@ -116,7 +121,7 @@ func (s *Server) SendOrgSlackDigest(r *http.Request, login string) {
 	if err != nil || strings.TrimSpace(org.SlackWebhookURL) == "" {
 		return
 	}
-	savings, _ := s.activeStore().ListRealizedSavings(r.Context())
+	savings, _ := ledger.OrganizationSavings(r.Context(), s.activeStore(), login)
 	msg := ledger.RenderSlackMonthlyDigest(login, org.Plan, 0, savings, 0, 0)
 	_ = ledger.SendSlackDigest(r.Context(), org.SlackWebhookURL, msg, nil)
 }

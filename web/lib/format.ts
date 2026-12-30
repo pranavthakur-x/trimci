@@ -55,9 +55,12 @@ export function confirmedSavings(dash: Dashboard, repoID: number) {
 }
 
 export function topIssue(dash: Dashboard, repoID: number) {
-  return repoFindings(dash, repoID)
-    .filter((f) => f.status === "open")
-    .sort((a, b) => Number(b.est_monthly_savings_usd || 0) - Number(a.est_monthly_savings_usd || 0))[0] || null;
+  return (
+    repoFindings(dash, repoID)
+      .filter((f) => f.status === "open")
+      .sort((a, b) => Number(b.est_monthly_savings_usd || 0) - Number(a.est_monthly_savings_usd || 0))[0] ||
+    null
+  );
 }
 
 export function findRepo(dash: Dashboard, owner: string, name: string) {
@@ -75,7 +78,9 @@ export function statusTitle(status: string) {
 }
 
 export function repoInitial(name: string) {
-  const ch = String(name || "").trim().charAt(0);
+  const ch = String(name || "")
+    .trim()
+    .charAt(0);
   return ch ? ch.toUpperCase() : "?";
 }
 
@@ -97,7 +102,7 @@ export function rewriteRegression(text: string) {
 export function cacheSentence(rv: RepoView) {
   const used = Number(rv.cache_active_gb || 0).toFixed(1);
   if (rv.near_ten_gb_cliff) {
-    return `This repository is using ${used} GB of the 10 GB cache limit, which is close to full.`;
+    return `This repository is using ${used} GB of cache. Check your repository’s configured limit and review old entries.`;
   }
-  return `This repository is using ${used} GB of the 10 GB cache limit.`;
+  return `This repository is using ${used} GB of cache. GitHub repository settings can change the storage limit.`;
 }

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/trimci/trimci/internal/analyzer"
+	"github.com/trimci/trimci/internal/assist"
 	"github.com/trimci/trimci/internal/benchmark"
+	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/ghapp"
 	"github.com/trimci/trimci/internal/janitor"
 	"github.com/trimci/trimci/internal/obs"
@@ -77,6 +79,7 @@ func main() {
 	pe := patcher.NewEngine(ae)
 	ct := benchmark.NewConfidenceTracker()
 	orch := ghapp.NewOrchestrator(st, gw, ae, pe, ct)
+	orch.SetReviewer(assist.Client{APIKey: os.Getenv("OPENAI_API_KEY"), BaseURL: os.Getenv("OPENAI_BASE_URL"), Model: os.Getenv("OPENAI_MODEL")})
 
 	// Register durable async queue worker handlers
 	wp := queue.NewWorkerPool(jq, 250*time.Millisecond)
@@ -88,8 +91,11 @@ func main() {
 		if inst, iErr := st.GetInstallation(ctx, p.InstallationID); iErr == nil && inst.SuspendedAt != nil {
 			return nil
 		}
-		_, err := orch.SyncAndAuditRepository(ctx, p.InstallationID, p.Owner, p.Repo, false)
-		return err
+		result, err := orch.SyncAndAuditRepository(ctx, p.InstallationID, p.Owner, p.Repo, false)
+		if err != nil {
+			return err
+		}
+		return orch.RecomputeRealizedSavings(ctx, result.Repo.ID)
 	})
 	wp.Register(queue.JobBenchmarkEval, func(ctx context.Context, job *queue.Job) error {
 		var p web.BenchmarkJobPayload
@@ -113,6 +119,7 @@ func main() {
 	wp.Register(queue.JobSavingsRecompute, func(ctx context.Context, job *queue.Job) error {
 		var p struct {
 			RepoID   int64     `json:"repo_id"`
+			RunID    int64     `json:"run_id"`
 			PRNumber int       `json:"pr_number"`
 			MergedAt time.Time `json:"merged_at"`
 		}
@@ -121,6 +128,28 @@ func main() {
 		}
 		if p.PRNumber > 0 {
 			return orch.HandleMergedOptimizationPR(ctx, p.RepoID, p.PRNumber, p.MergedAt)
+		}
+		if p.RunID > 0 {
+			repo, err := st.GetRepository(ctx, p.RepoID)
+			if err != nil {
+				return err
+			}
+			if !repo.IsEnabled || repo.InstallationID != job.InstallationID {
+				return nil
+			}
+			run, jobs, err := gw.FetchCompletedRun(ctx, repo, p.RunID)
+			if err != nil {
+				return err
+			}
+			if run.ID == 0 {
+				return nil
+			}
+			if err := st.RecordWorkflowRuns(ctx, []domain.WorkflowRun{run}); err != nil {
+				return err
+			}
+			if err := st.RecordWorkflowJobs(ctx, jobs); err != nil {
+				return err
+			}
 		}
 		return orch.RecomputeRealizedSavings(ctx, p.RepoID)
 	})

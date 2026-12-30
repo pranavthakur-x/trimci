@@ -824,7 +824,7 @@ func (p *PostgresStore) RecordRealizedSavings(ctx context.Context, rs domain.Rea
 		INSERT INTO realized_savings (
 			id, pr_id, repo_id, baseline_cost_per_run, post_merge_cost_per_run,
 			post_merge_runs_count, realized_monthly_usd, window_start, window_end
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (id) DO NOTHING
 	`, rs.ID, rs.PRID, rs.RepoID, rs.BaselineCostPerRun, rs.PostMergeCostPerRun,
 		rs.PostMergeRunsCount, rs.RealizedMonthlyUSD, rs.WindowStart, rs.WindowEnd)
 	if qErr != nil {

@@ -3,25 +3,35 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import {
-  Command,
-  FileSearch,
-  FolderGit2,
-  GitCompare,
-  LayoutDashboard,
-  Search,
-  Settings,
-} from "lucide-react";
+import { Command, FileSearch, FolderGit2, GitCompare, LayoutDashboard, Search, Settings } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
+import { Brand } from "./Brand";
 import { SPRING_SNAPPY, ToastMotion } from "./MotionPrimitives";
 import { useWorkspace } from "./WorkspaceProvider";
 import { displayTitle, openIssueCount, repoHref, splitRepo } from "@/lib/format";
 
 const NAV = [
   { href: "/app", label: "Overview", icon: LayoutDashboard, match: (path: string) => path === "/app" },
-  { href: "/audit", label: "Check a workflow", icon: FileSearch, match: (path: string) => path.startsWith("/audit") },
-  { href: "/compare", label: "Compare a PR", icon: GitCompare, match: (path: string) => path.startsWith("/compare") },
-  { href: "/settings", label: "Settings", icon: Settings, match: (path: string) => path.startsWith("/settings") },
+  {
+    href: "/audit",
+    label: "Workflow review",
+    short: "Review",
+    icon: FileSearch,
+    match: (path: string) => path.startsWith("/audit"),
+  },
+  {
+    href: "/compare",
+    label: "Compare workflows",
+    short: "Compare",
+    icon: GitCompare,
+    match: (path: string) => path.startsWith("/compare"),
+  },
+  {
+    href: "/settings",
+    label: "Settings",
+    icon: Settings,
+    match: (path: string) => path.startsWith("/settings"),
+  },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -32,6 +42,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(0);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -49,8 +60,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const cmdItems = useMemo(() => {
     const items: Array<{ id: string; label: string; meta: string; href: string }> = [
       { id: "nav-app", label: "Workspace Overview", meta: "Page", href: "/app" },
-      { id: "nav-audit", label: "Check a Workflow YAML", meta: "Studio", href: "/audit" },
-      { id: "nav-compare", label: "Compare a Pull Request", meta: "Cost Guardrail", href: "/compare" },
+      { id: "nav-audit", label: "Review a workflow", meta: "Page", href: "/audit" },
+      { id: "nav-compare", label: "Compare workflows", meta: "Page", href: "/compare" },
       { id: "nav-settings", label: "Workspace Settings & Slack", meta: "Preferences", href: "/settings" },
       { id: "nav-site", label: "Public Website", meta: "Landing", href: "/" },
     ];
@@ -68,30 +79,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       items.push({
         id: `f-${f.id}`,
         label: displayTitle(f),
-        meta: `${splitRepo(rv.repository.full_name).name} · -$${Number(f.est_monthly_savings_usd || 0).toFixed(2)}`,
+        meta: `${splitRepo(rv.repository.full_name).name} · ${f.est_monthly_savings_usd > 0 ? "$" + f.est_monthly_savings_usd.toFixed(2) + "/mo" : "Unpriced"}`,
         href: repoHref(rv.repository.full_name, `/issues/${encodeURIComponent(f.id)}`),
       });
     }
     const q = query.trim().toLowerCase();
     if (!q) return items.slice(0, 10);
-    return items.filter((it) => it.label.toLowerCase().includes(q) || it.meta.toLowerCase().includes(q)).slice(0, 10);
+    return items
+      .filter((it) => it.label.toLowerCase().includes(q) || it.meta.toLowerCase().includes(q))
+      .slice(0, 10);
   }, [dashboard, query, repos]);
 
   return (
     <div className="app">
       <aside className="sidebar">
         <div className="sidebar-top">
-          <Link className="brand" href="/app">
-            <span className="brand-mark" aria-hidden="true">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.3">
-                <path d="M2.5 4h11M8 4v9.5M4.5 13.5h7" />
-              </svg>
-            </span>
-            <span className="brand-copy">
-              TrimCI
-              <small>CI FinOps</small>
-            </span>
-          </Link>
+          <Brand />
           <button
             type="button"
             className="cmd-trigger"
@@ -133,12 +136,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div className="side-group">
             <div className="side-label">Repositories</div>
+            {!repos.length && (
+              <Link className="side-link" href="/app?add=1">
+                + Scan a repository
+              </Link>
+            )}
             <div className="side-repos">
               {repos.map((rv) => {
                 const { owner, name } = splitRepo(rv.repository.full_name);
                 const href = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
                 const open = dashboard ? openIssueCount(dashboard, rv.repository.id) : 0;
-                const isActive = pathname.startsWith(href);
+                const isActive = pathname === href || pathname.startsWith(href + "/");
                 return (
                   <Link
                     key={rv.repository.id}
@@ -158,7 +166,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       <FolderGit2 size={15} aria-hidden="true" />
                       <span className="side-repo-copy">
                         <span className="side-repo-name">{name}</span>
-                        <span className="side-repo-owner">{owner}</span>
+                        <span className="side-repo-owner">
+                          {owner}
+                          {rv.is_sample ? " · Sample" : ""}
+                        </span>
                       </span>
                     </span>
                     {open > 0 ? <span className="side-count">{open}</span> : null}
@@ -170,7 +181,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </nav>
 
         <div className="side-foot">
-          <Link className="side-site" href="/">Website</Link>
+          <div className="side-scenery" aria-hidden="true" />
           {session.oauth_required ? (
             session.signed_in ? (
               <div className="side-account">
@@ -181,7 +192,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             ) : (
               <>
                 {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-                <a className="side-account" href="/auth/github">Sign in with GitHub</a>
+                <a className="side-account" href="/auth/github">
+                  Sign in with GitHub
+                </a>
               </>
             )
           ) : (
@@ -195,14 +208,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       <div className="stage">
         <header className="mobile-bar">
-          <Link className="brand" href="/app">TrimCI</Link>
+          <div className="mobile-top">
+            <Brand />
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-label="Open command menu"
+              onClick={() => setCmdOpen(true)}
+            >
+              <Search size={15} /> Search
+            </button>
+          </div>
           <nav className="mobile-nav" aria-label="Primary">
             {NAV.map((item) => {
               const Icon = item.icon;
               return (
-                <Link key={item.href} href={item.href} aria-current={item.match(pathname) ? "page" : undefined}>
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  aria-current={item.match(pathname) ? "page" : undefined}
+                >
                   <Icon size={15} aria-hidden="true" />
-                  {item.label}
+                  {item.short ?? item.label}
                 </Link>
               );
             })}
@@ -238,19 +265,40 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <Command size={15} aria-hidden="true" />
                 <input
                   autoFocus
+                  aria-label="Jump to a page or issue"
+                  onKeyDown={(event) => {
+                    if (!cmdItems.length) return;
+                    if (event.key === "Enter") {
+                      router.push(cmdItems[selected]?.href || cmdItems[0].href);
+                      setCmdOpen(false);
+                      setQuery("");
+                      setSelected(0);
+                    }
+                    if (["ArrowUp", "ArrowDown"].includes(event.key)) {
+                      event.preventDefault();
+                      const next =
+                        (selected + (event.key === "ArrowDown" ? 1 : -1) + cmdItems.length) % cmdItems.length;
+                      setSelected(next);
+                      document.getElementById("destination-" + next)?.scrollIntoView({ block: "nearest" });
+                    }
+                  }}
                   className="cmd-input"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setSelected(0);
+                  }}
                   placeholder="Jump to repository, finding, or tool…"
                 />
                 <kbd>ESC</kbd>
               </div>
               <div className="cmd-list">
-                {cmdItems.map((it) => (
+                {cmdItems.map((it, i) => (
                   <button
                     key={it.id}
                     type="button"
-                    className="cmd-row"
+                    id={"destination-" + i}
+                    className={selected === i ? "cmd-row selected" : "cmd-row"}
                     onClick={() => {
                       setCmdOpen(false);
                       setQuery("");

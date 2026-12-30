@@ -58,11 +58,7 @@ func (r *concurrencyCancelRule) Detect(ctx context.Context, in *AnalysisInput) (
 	summary := fmt.Sprintf("%d superseded PR workflow runs overlapped in the last %d days.", replay.SupersededRunsCount, in.ObservationDays)
 
 	if len(in.Runs) == 0 {
-		// Offline static audit fallback (conservative: ~22% of 100 PR runs/mo superseded).
 		confidence = domain.ConfidenceMedium
-		estPerRunMins, avgRate := estimateStaticWorkflowCost(ctx, in)
-		monthlyMins = int(math.Round(float64(estPerRunMins) * 22.0))
-		monthlyUSD = roundUSD(float64(monthlyMins) * avgRate)
 		summary = "Static audit: workflow triggers on pull_request without concurrency cancellation."
 	} else if replay.SupersededRunsCount == 0 {
 		return nil, nil
@@ -130,8 +126,8 @@ func (r *duplicatePushPRTriggerRule) Detect(ctx context.Context, in *AnalysisInp
 
 	if len(in.Runs) > 0 {
 		type shaPair struct {
-			hasPR       bool
-			pushRuns    []domain.WorkflowRun
+			hasPR    bool
+			pushRuns []domain.WorkflowRun
 		}
 		bySHA := make(map[string]*shaPair)
 		var totalFeaturePushes int
@@ -177,10 +173,6 @@ func (r *duplicatePushPRTriggerRule) Detect(ctx context.Context, in *AnalysisInp
 		dupUSD = roundUSD(dupUSD * scale)
 	} else {
 		confidence = domain.ConfidenceMedium
-		estMins, avgRate := estimateStaticWorkflowCost(ctx, in)
-		dupCount = 45
-		dupMins = estMins * 45
-		dupUSD = roundUSD(float64(dupMins) * avgRate)
 	}
 
 	return []domain.Finding{{
@@ -194,7 +186,7 @@ func (r *duplicatePushPRTriggerRule) Detect(ctx context.Context, in *AnalysisInp
 			SampledRunsCount:   len(in.Runs),
 			EvidenceRunIDs:     evidenceIDs,
 			DuplicateRunsCount: dupCount,
-			Summary:            fmt.Sprintf("%d duplicate push+pull_request runs executed on identical commit SHAs.", dupCount),
+			Summary:            duplicateEvidence(dupCount),
 		},
 		Patch: domain.PatchSpec{
 			RuleID: domain.RuleDuplicatePushPRTrigger,
@@ -230,10 +222,13 @@ func (r *missingPathFiltersRule) Detect(ctx context.Context, in *AnalysisInput) 
 			continue
 		}
 		for _, step := range job.Steps {
+			if step != nil && step.ID != nil && strings.EqualFold(step.ID.Value, "trimci_changes") {
+				return nil, nil
+			}
 			if step != nil && step.Exec != nil {
 				if act, ok := step.Exec.(*actionlint.ExecAction); ok && act.Uses != nil {
 					u := strings.ToLower(act.Uses.Value)
-					if strings.Contains(u, "markdown") || strings.Contains(u, "Vale") || strings.Contains(u, "lychee") {
+					if strings.Contains(u, "markdown") || strings.Contains(u, "vale") || strings.Contains(u, "lychee") {
 						return nil, nil
 					}
 				}
@@ -261,7 +256,7 @@ func (r *missingPathFiltersRule) Detect(ctx context.Context, in *AnalysisInput) 
 	var sampledWithFiles int
 
 	for _, run := range in.Runs {
-		if len(run.ChangedFiles) == 0 {
+		if run.Event != "pull_request" || run.IsForkPR || len(run.ChangedFiles) == 0 {
 			continue
 		}
 		sampledWithFiles++
@@ -291,7 +286,7 @@ func (r *missingPathFiltersRule) Detect(ctx context.Context, in *AnalysisInput) 
 
 	rationale := "Docs-only PRs (`**.md`, `docs/**`) are triggering full CI suites unnecessarily."
 	if hasRequiredCheck {
-		rationale += " Because this workflow contains a Required Status Check, TrimCI uses a safe internal job guard instead of `paths-ignore` so PR merges never deadlock on 'Expected — Waiting for status'."
+		rationale += " The internal guard preserves the required job and checkout. Any savings estimate is an upper bound. Verify that documentation changes need no tests or build artifacts."
 	}
 
 	return []domain.Finding{{
@@ -319,12 +314,7 @@ func isAllNonCodeDocsFiles(files []string) bool {
 		return false
 	}
 	for _, f := range files {
-		lower := strings.ToLower(strings.TrimSpace(f))
-		base := filepath.Base(lower)
-		if strings.HasSuffix(lower, ".md") ||
-			strings.HasPrefix(lower, "docs/") ||
-			base == "license" ||
-			strings.HasPrefix(lower, ".vscode/") {
+		if strings.HasSuffix(f, ".md") || strings.HasPrefix(f, "docs/") {
 			continue
 		}
 		return false
@@ -389,13 +379,7 @@ func (r *missingDepCacheRule) Detect(ctx context.Context, in *AnalysisInput) ([]
 				continue
 			}
 		} else {
-			spec := pricing.ResolveRunnerSpec(ctx, labels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-			savedMinsPerRun := 1
-			if reductionSec >= 90 {
-				savedMinsPerRun = 2
-			}
-			monthlyMins = savedMinsPerRun * 100
-			monthlyUSD = roundUSD(float64(monthlyMins) * spec.RatePerMinUSD)
+			reductionSec = 0
 		}
 
 		// Edge Case #6: Switch PRs to read-only restore if repo cache exceeds 6 GB!
@@ -408,12 +392,12 @@ func (r *missingDepCacheRule) Detect(ctx context.Context, in *AnalysisInput) ([]
 			EstMonthlyMinsSaved:  monthlyMins,
 			EstPRLatencySavedSec: reductionSec,
 			Title:                fmt.Sprintf("Enable %s dependency caching in job `%s`", pm, jobID),
-			Rationale:            fmt.Sprintf("Job `%s` installs %s dependencies cold on every run (~%ds). Caching against `%s` eliminates redundant package downloads.", jobID, pm, installSec, lockfile),
+			Rationale:            fmt.Sprintf("Job `%s` installs %s dependencies without an explicit cache. Check the path to `%s` and compare subsequent installs on a warm cache.", jobID, pm, lockfile),
 			Evidence: domain.Evidence{
 				ObservationDays:    in.ObservationDays,
 				SampledRunsCount:   len(jobTelemetry),
 				BaselineP50Seconds: percentileDurationSec(jobTelemetry, 50),
-				Summary:            fmt.Sprintf("Cold %s install detected in job `%s` (~%ds step runtime).", pm, jobID, installSec),
+				Summary:            fmt.Sprintf("Uncached %s install in job `%s`. The model assumes a 65%% reduction in install time.", pm, jobID),
 			},
 			Patch: domain.PatchSpec{
 				RuleID:             domain.RuleMissingDepCache,
@@ -663,7 +647,7 @@ func (r *brokenOrThrashingCacheRule) Detect(ctx context.Context, in *AnalysisInp
 			}
 
 			jobTelemetry := filterJobsByName(in.Jobs, jobID, job)
-			monthlyUSD, monthlyMins, latencySaved := estimateBrokenCacheSavings(ctx, in, job, jobTelemetry)
+			monthlyUSD, monthlyMins, latencySaved := estimateBrokenCacheSavings(ctx, in, jobTelemetry)
 			confidence := domain.ConfidenceHigh
 			if len(jobTelemetry) == 0 {
 				confidence = domain.ConfidenceMedium
@@ -750,18 +734,13 @@ func computeNonForkCacheHitRate(in *AnalysisInput, jobID string, jobObj *actionl
 	return math.Round((float64(hits)/float64(total))*1000) / 10, total, limitFails
 }
 
-func estimateBrokenCacheSavings(ctx context.Context, in *AnalysisInput, job *actionlint.Job, jobTelemetry []domain.WorkflowJob) (usd float64, mins int, latencySec int) {
+func estimateBrokenCacheSavings(ctx context.Context, in *AnalysisInput, jobTelemetry []domain.WorkflowJob) (usd float64, mins int, latencySec int) {
 	if len(jobTelemetry) > 0 {
-		// Compare observed hit jobs vs miss jobs when both exist; otherwise conservative 90s reduction.
+		// Replay a modeled 95-second reduction against observed billing boundaries.
 		sim := pricing.SimulateStepReduction(ctx, jobTelemetry, 95, in.ObservationDays)
-		if sim.MonthlyMinsSaved > 0 {
-			return sim.MonthlySavingsUSD, sim.MonthlyMinsSaved, sim.AvgLatencySavedSec
-		}
+		return sim.MonthlySavingsUSD, sim.MonthlyMinsSaved, sim.AvgLatencySavedSec
 	}
-	labels, _ := jobStaticLabels(job)
-	spec := pricing.ResolveRunnerSpec(ctx, labels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-	mins = 160
-	return roundUSD(float64(mins) * spec.RatePerMinUSD), mins, 95
+	return 0, 0, 0
 }
 
 func sanitizeVolatileCacheKey(rawKey string, matrixAxes []string) string {
@@ -859,10 +838,7 @@ func (r *missingDockerGHACacheRule) Detect(ctx context.Context, in *AnalysisInpu
 				monthlyMins = sim.MonthlyMinsSaved
 				confidence = domain.ConfidenceHigh
 			} else {
-				labels, _ := jobStaticLabels(job)
-				spec := pricing.ResolveRunnerSpec(ctx, labels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-				monthlyMins = 200
-				monthlyUSD = roundUSD(float64(monthlyMins) * spec.RatePerMinUSD)
+				reductionSec = 0
 			}
 
 			needBuildxStr := "false"
@@ -898,20 +874,9 @@ func (r *missingDockerGHACacheRule) Detect(ctx context.Context, in *AnalysisInpu
 	return out, nil
 }
 
-func estimateStaticWorkflowCost(ctx context.Context, in *AnalysisInput) (minsPerRun int, avgRate float64) {
-	if in.Parsed == nil || in.Parsed.Workflow == nil || len(in.Parsed.Workflow.Jobs) == 0 {
-		return 4, 0.006
-	}
-	var totalRate float64
-	var count int
-	for _, job := range in.Parsed.Workflow.Jobs {
-		labels, _ := jobStaticLabels(job)
-		spec := pricing.ResolveRunnerSpec(ctx, labels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-		totalRate += spec.RatePerMinUSD
-		count++
-	}
+func duplicateEvidence(count int) string {
 	if count == 0 {
-		return 4, 0.006
+		return "Push and pull request triggers can overlap. No run history was provided."
 	}
-	return count * 3, totalRate / float64(count)
+	return fmt.Sprintf("%d duplicate push and pull request runs on identical commits.", count)
 }

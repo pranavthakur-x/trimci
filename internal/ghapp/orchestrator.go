@@ -9,9 +9,11 @@ import (
 
 	"github.com/trimci/trimci/internal/analyzer"
 	"github.com/trimci/trimci/internal/apperr"
+	"github.com/trimci/trimci/internal/assist"
 	"github.com/trimci/trimci/internal/benchmark"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/firewall"
+	"github.com/trimci/trimci/internal/guard"
 	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/patcher"
 	"github.com/trimci/trimci/internal/pricing"
@@ -26,6 +28,7 @@ type Orchestrator struct {
 	analyzer   *analyzer.Engine
 	patcher    *patcher.Engine
 	confidence *benchmark.ConfidenceTracker
+	reviewer   assist.Client
 }
 
 // NewOrchestrator constructs a full TrimCI domain orchestrator.
@@ -122,15 +125,16 @@ func (o *Orchestrator) SyncAndAuditRepository(
 	wfByPath := make(map[string]domain.WorkflowFile, len(workflows))
 	for _, wf := range workflows {
 		wfByPath[wf.Path] = wf
+		wfRuns, wfJobs, wfEvents := workflowTelemetry(runs, jobs, cacheEvents, wf)
 		wfFindings, aErr := o.analyzer.Analyze(ctx, &analyzer.AnalysisInput{
 			Repo:              repo,
 			Workflow:          wf,
-			Runs:              filterRunsForWorkflow(runs, wf),
-			Jobs:              jobs,
-			CacheEvents:       cacheEvents,
+			Runs:              wfRuns,
+			Jobs:              wfJobs,
+			CacheEvents:       wfEvents,
 			CacheSnap:         cacheSnap,
 			ObservationDays:   observationDays,
-			IncludeBelowFloor: readOnlyCLI,
+			IncludeBelowFloor: readOnlyCLI || repo.Config.Mode == domain.ModeReadOnly,
 		})
 		if aErr != nil {
 			continue
@@ -142,7 +146,7 @@ func (o *Orchestrator) SyncAndAuditRepository(
 				// Any candidate patch that fails any of the 4 compilers is silently filtered out!
 				continue
 			}
-			f.UnifiedDiffPreview = pRes.UnifiedDiff
+			f.UnifiedDiffPreview = guard.ScrubSecrets(pRes.UnifiedDiff)
 			f.PatchedYAML = pRes.PatchedYAML
 			if o.store != nil {
 				saved, uErr := o.store.UpsertFinding(ctx, f)
@@ -157,12 +161,12 @@ func (o *Orchestrator) SyncAndAuditRepository(
 	}
 
 	out.Repo = repo
-	if readOnlyCLI {
+	if readOnlyCLI || repo.Config.Mode == domain.ModeReadOnly {
 		return out, nil
 	}
 
 	// Lock 2: Active 10 GB Merged-Branch Cache Garbage Collector
-	if repo.Config.EnableCacheAutoCleaner {
+	if repo.Config.EnableCacheAutoCleaner && openPRRefs != nil {
 		evictIDs := firewall.SelectEvictableCaches(ctx, cacheSnap, repo.DefaultBranch, openPRRefs, time.Now().UTC())
 		for _, cid := range evictIDs {
 			if o.gh.DeleteCacheEntry(ctx, installationID, owner, repoName, cid) == nil {
@@ -179,7 +183,7 @@ func (o *Orchestrator) SyncAndAuditRepository(
 				break
 			}
 			f := &out.Findings[idx]
-			if f.Status != domain.FindingOpen || o.confidence.ShouldDemoteRule(f.RuleID) {
+			if f.Status != domain.FindingOpen || f.Evidence.SampledRunsCount == 0 || o.confidence.ShouldDemoteRule(f.RuleID) {
 				continue
 			}
 			wf := wfByPath[f.WorkflowPath]
@@ -295,7 +299,7 @@ func (o *Orchestrator) HandleIssueCheckboxEdit(ctx context.Context, repoID int64
 				continue
 			}
 			f, fErr := o.store.GetFinding(ctx, m.Target)
-			if fErr != nil || f.Status == domain.FindingPRCreated {
+			if fErr != nil || f.RepoID != repoID || f.Status != domain.FindingOpen || repo.Config.Mode == domain.ModeReadOnly {
 				continue
 			}
 			wf, ok := wfMap[f.WorkflowPath]
@@ -556,12 +560,29 @@ func (o *Orchestrator) enforcePrivateRepoLimit(ctx context.Context, owner string
 	return nil
 }
 
-func filterRunsForWorkflow(runs []domain.WorkflowRun, wf domain.WorkflowFile) []domain.WorkflowRun {
-	var out []domain.WorkflowRun
+// Match by run ID as job names are only unique within a workflow.
+func workflowTelemetry(runs []domain.WorkflowRun, jobs []domain.WorkflowJob, events []domain.CacheEvent, wf domain.WorkflowFile) ([]domain.WorkflowRun, []domain.WorkflowJob, []domain.CacheEvent) {
+	ids := map[int64]bool{}
+	var matchedRuns []domain.WorkflowRun
 	for _, r := range runs {
-		if r.WorkflowPath == "" || r.WorkflowPath == wf.Path || (wf.GitHubWorkflowID != 0 && r.WorkflowID == wf.GitHubWorkflowID) {
-			out = append(out, r)
+		if (wf.Path != "" && r.WorkflowPath == wf.Path) || (r.WorkflowPath == "" && wf.GitHubWorkflowID != 0 && r.WorkflowID == wf.GitHubWorkflowID) {
+			matchedRuns = append(matchedRuns, r)
+			ids[r.ID] = true
 		}
 	}
-	return out
+	var matchedJobs []domain.WorkflowJob
+	jobIDs := map[int64]bool{}
+	for _, j := range jobs {
+		if ids[j.RunID] {
+			matchedJobs = append(matchedJobs, j)
+			jobIDs[j.ID] = true
+		}
+	}
+	var matchedEvents []domain.CacheEvent
+	for _, e := range events {
+		if jobIDs[e.JobID] {
+			matchedEvents = append(matchedEvents, e)
+		}
+	}
+	return matchedRuns, matchedJobs, matchedEvents
 }

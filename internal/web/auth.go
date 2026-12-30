@@ -20,7 +20,7 @@ const sessionCookie = "trimci_session"
 
 type sessionUser struct {
 	Login string   `json:"login"`
-	Orgs  []string `json:"orgs"`
+	Orgs  []string `json:"managed_orgs"`
 	Exp   int64    `json:"exp"`
 }
 
@@ -29,13 +29,13 @@ func (s *Server) oauthEnabled() bool {
 }
 
 func (s *Server) sessionSecret() []byte {
-	if secret := strings.TrimSpace(s.cfg.SessionSecret); secret != "" {
-		return []byte(secret)
-	}
-	return []byte("trimci-local-session")
+	return []byte(strings.TrimSpace(s.cfg.SessionSecret))
 }
 
 func (s *Server) currentUser(r *http.Request) (sessionUser, bool) {
+	if !s.oauthEnabled() {
+		return sessionUser{}, false
+	}
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
 		return sessionUser{}, false
@@ -61,7 +61,7 @@ func (s *Server) currentUser(r *http.Request) (sessionUser, bool) {
 }
 
 func (s *Server) writeSession(w http.ResponseWriter, user sessionUser) {
-	user.Exp = time.Now().Add(7 * 24 * time.Hour).Unix()
+	user.Exp = time.Now().Add(time.Hour).Unix()
 	raw, _ := json.Marshal(user)
 	payload := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, s.sessionSecret())
@@ -71,8 +71,8 @@ func (s *Server) writeSession(w http.ResponseWriter, user sessionUser) {
 		Value:    payload + "." + hex.EncodeToString(mac.Sum(nil)),
 		Path:     "/",
 		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   7 * 24 * 3600,
+		SameSite: http.SameSiteLaxMode, Secure: strings.HasPrefix(s.cfg.PublicBaseURL, "https://"),
+		MaxAge: 3600,
 	})
 }
 
@@ -115,7 +115,7 @@ func (s *Server) handleAuthGitHub(w http.ResponseWriter, r *http.Request) {
 	stateBytes := make([]byte, 16)
 	_, _ = rand.Read(stateBytes)
 	state := hex.EncodeToString(stateBytes)
-	http.SetCookie(w, &http.Cookie{Name: "trimci_oauth_state", Value: state, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 600})
+	http.SetCookie(w, &http.Cookie{Name: "trimci_oauth_state", Value: state, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: strings.HasPrefix(s.cfg.PublicBaseURL, "https://"), MaxAge: 600})
 	q := url.Values{}
 	q.Set("client_id", s.cfg.GitHubClientID)
 	q.Set("scope", "read:org")
@@ -148,8 +148,9 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
+	http.SetCookie(w, &http.Cookie{Name: "trimci_oauth_state", Path: "/", HttpOnly: true, MaxAge: -1})
 	s.writeSession(w, sessionUser{Login: login, Orgs: orgs})
-	http.Redirect(w, r, "/", http.StatusFound)
+	http.Redirect(w, r, "/app", http.StatusFound)
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -161,6 +162,7 @@ func (s *Server) handleAPISession(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.currentUser(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"oauth_required":     s.oauthEnabled(),
+		"ai_configured":      s.assistClient().Enabled(),
 		"signed_in":          ok,
 		"login":              user.Login,
 		"orgs":               user.Orgs,
@@ -199,7 +201,7 @@ func fetchGitHubIdentity(r *http.Request, token string) (string, []string, error
 	if err != nil {
 		return "", nil, err
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "https://api.github.com/user/orgs", nil)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "https://api.github.com/user/memberships/orgs?state=active&per_page=100", nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -211,17 +213,33 @@ func fetchGitHubIdentity(r *http.Request, token string) (string, []string, error
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	var orgs []struct {
-		Login string `json:"login"`
-	}
-	_ = json.Unmarshal(raw, &orgs)
+	// Until per-repository user access is available, membership by itself
+	// cannot authorize an organization-wide dashboard, billing or Slack.
 	out := []string{login}
-	for _, org := range orgs {
-		if org.Login != "" {
-			out = append(out, org.Login)
-		}
+	if resp.StatusCode == http.StatusOK {
+		out = append(out, managedOrganizations(raw)...)
 	}
 	return login, out, nil
+}
+
+func managedOrganizations(raw []byte) []string {
+	var entries []struct {
+		State        string `json:"state"`
+		Role         string `json:"role"`
+		Organization struct {
+			Login string `json:"login"`
+		} `json:"organization"`
+	}
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var result []string
+	for _, entry := range entries {
+		if entry.State == "active" && entry.Role == "admin" && entry.Organization.Login != "" {
+			result = append(result, entry.Organization.Login)
+		}
+	}
+	return result
 }
 
 func githubAPIString(r *http.Request, token, endpoint, field string) (string, error) {

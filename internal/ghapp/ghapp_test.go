@@ -125,7 +125,7 @@ func TestOrchestrator_EndToEndBackfillCacheGCDraftPRBenchmarkAndCheckboxSnooze(t
 	cfg := domain.DefaultRepoConfig()
 	cfg.Mode = domain.ModeDraftPR
 	cfg.EnableCacheAutoCleaner = true
-	cfg.MinMonthlySavingsUSD = 5.0 // allow >=2 static fixture findings ($16.80 + $8.37) above floor to verify MaxOpenPRs=1 cap
+	cfg.MinMonthlySavingsUSD = 5.0
 
 	st := store.NewMemoryStore()
 	fakeGH := &fakeGitHubGateway{
@@ -157,6 +157,7 @@ jobs:
           npx eslint .
 `),
 		}},
+		openPRRefs: map[string]bool{}, // Successful lookup with no open pull requests.
 		cacheSnap: domain.CacheSnapshot{
 			RepoID:          555,
 			ActiveSizeBytes: 8_200_000_000, // > 7.5 GB -> triggers Lock 2 Cache GC!
@@ -165,6 +166,20 @@ jobs:
 				{ID: 9, Ref: "refs/pull/4/merge", SizeInBytes: 3_000_000_000, LastAccessedAt: now.Add(-72 * time.Hour)},
 			},
 		},
+	}
+
+	// Six overlapping pairs, so runner savings and cancellation both clear the floor.
+	for i := 0; i < 12; i++ {
+		start := now.Add(-20 * time.Hour).Add(time.Duration(i) * time.Minute)
+		end := start.Add(4 * time.Minute)
+		id := int64(i + 1)
+		fakeGH.runs = append(fakeGH.runs, domain.WorkflowRun{
+			ID: id, RepoID: 555, WorkflowPath: fakeGH.workflows[0].Path, Event: "pull_request", HeadBranch: "feature", PRNumber: i/2 + 1,
+			CreatedAt: start, StartedAt: start, CompletedAt: end, Conclusion: "success",
+		})
+		fakeGH.jobs = append(fakeGH.jobs, domain.WorkflowJob{
+			ID: id + 100, RepoID: 555, RunID: id, Name: "lint", RunnerLabels: []string{"macos-latest"}, StartedAt: start, CompletedAt: end, Conclusion: "success",
+		})
 	}
 
 	orch := ghapp.NewOrchestrator(st, fakeGH, nil, nil, nil)

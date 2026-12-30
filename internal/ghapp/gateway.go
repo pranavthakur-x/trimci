@@ -171,9 +171,12 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 	// Single Git Tree call inspects root lockfiles, .yarn/cache Zero-Installs, .trimci.yml, and .github/workflows/*.yml!
 	tree, tResp, tErr := gh.Git.GetTree(ctx, owner, repoName, defaultBranch, true)
 	g.recordRate(installationID, tResp)
-	if tErr == nil && tree != nil {
+	if tErr != nil || tree == nil || tree.GetTruncated() {
+		return domain.Repository{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchRepositorySnapshot", "Could not read the complete workflow tree.", tErr)
+	}
+	if tree != nil {
 		var workflowPaths []string
-		hasConfigFile := false
+		configFile := ""
 		for _, entry := range tree.Entries {
 			p := entry.GetPath()
 			switch p {
@@ -181,7 +184,7 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 				"requirements.txt", "poetry.lock", "uv.lock", "go.sum", "Cargo.lock":
 				repo.RootLockfiles = append(repo.RootLockfiles, p)
 			case ".trimci.yml", ".trimci.yaml":
-				hasConfigFile = true
+				configFile = p
 			}
 			if strings.HasPrefix(p, ".yarn/cache/") {
 				repo.HasYarnZeroInstall = true
@@ -193,8 +196,8 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 			}
 		}
 
-		if hasConfigFile {
-			if rawCfg, _, cfgErr := fetchRawRepoFile(ctx, gh, owner, repoName, ".trimci.yml", defaultBranch); cfgErr == nil {
+		if configFile != "" {
+			if rawCfg, _, cfgErr := fetchRawRepoFile(ctx, gh, owner, repoName, configFile, defaultBranch); cfgErr == nil {
 				if parsedCfg, pErr := domain.ParseRepoConfig(rawCfg); pErr == nil {
 					repo.Config = parsedCfg
 				}
@@ -204,7 +207,7 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 		for _, wfPath := range workflowPaths {
 			rawYAML, sha, fErr := fetchRawRepoFile(ctx, gh, owner, repoName, wfPath, defaultBranch)
 			if fErr != nil {
-				continue
+				return domain.Repository{}, nil, fErr
 			}
 			workflows = append(workflows, domain.WorkflowFile{
 				ID:           obs.NewID("wf"),
@@ -236,8 +239,11 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 }
 
 func fetchRawRepoFile(ctx context.Context, gh *github.Client, owner, repo, path, ref string) ([]byte, string, error) {
-	fc, _, _, err := gh.Repositories.GetContents(ctx, owner, repo, path, &github.RepositoryContentGetOptions{Ref: ref})
+	fc, _, resp, err := gh.Repositories.GetContents(ctx, owner, repo, path, &github.RepositoryContentGetOptions{Ref: ref})
 	if err != nil || fc == nil {
+		if resp == nil || resp.StatusCode != http.StatusNotFound {
+			return nil, "", apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.fetchRawRepoFile", "GitHub file request failed", err)
+		}
 		return nil, "", apperr.Wrap(apperr.CodeNotFound, "ghapp.fetchRawRepoFile", "failed reading "+path, err)
 	}
 	contentStr, cErr := fc.GetContent()
@@ -245,6 +251,124 @@ func fetchRawRepoFile(ctx context.Context, gh *github.Client, owner, repo, path,
 		return nil, "", apperr.Wrap(apperr.CodeInternal, "ghapp.fetchRawRepoFile", "failed decoding base64 content", cErr)
 	}
 	return []byte(contentStr), fc.GetSHA(), nil
+}
+
+func runFromGitHub(repo domain.Repository, wr *github.WorkflowRun) domain.WorkflowRun {
+	isFork := wr.HeadRepository != nil && wr.Repository != nil && wr.HeadRepository.GetID() != wr.Repository.GetID()
+	var prNum int
+	if len(wr.PullRequests) > 0 && wr.PullRequests[0] != nil {
+		prNum = wr.PullRequests[0].GetNumber()
+	}
+	return domain.WorkflowRun{
+		ID:           wr.GetID(),
+		RepoID:       repo.ID,
+		WorkflowID:   wr.GetWorkflowID(),
+		WorkflowPath: wr.GetPath(),
+		Event:        wr.GetEvent(),
+		HeadBranch:   wr.GetHeadBranch(),
+		HeadSHA:      wr.GetHeadSHA(),
+		PRNumber:     prNum,
+		IsForkPR:     isFork,
+		RunAttempt:   max(1, wr.GetRunAttempt()),
+		Status:       wr.GetStatus(),
+		Conclusion:   wr.GetConclusion(),
+		CreatedAt:    wr.GetCreatedAt().Time,
+		StartedAt:    wr.GetRunStartedAt().Time,
+		CompletedAt:  wr.GetUpdatedAt().Time,
+	}
+}
+
+func jobFromGitHub(ctx context.Context, repo domain.Repository, dRun domain.WorkflowRun, gj *github.WorkflowJob) (domain.WorkflowJob, bool) {
+	spec := pricing.ResolveRunnerSpec(ctx, gj.Labels, repo.IsPrivate, repo.Config.CustomRunnerRatesPerMin)
+	durSec := pricing.SafeDurationSeconds(gj.GetStartedAt().Time, gj.GetCompletedAt().Time)
+	billed := pricing.BilledMinutesFromSeconds(durSec)
+
+	var steps []domain.JobStep
+	hasCacheStep := false
+	for _, gs := range gj.Steps {
+		if gs == nil {
+			continue
+		}
+		sName := gs.GetName()
+		if strings.Contains(strings.ToLower(sName), "cache") || strings.Contains(strings.ToLower(sName), "setup-") {
+			hasCacheStep = true
+		}
+		steps = append(steps, domain.JobStep{
+			Number:          int(gs.GetNumber()),
+			Name:            sName,
+			Conclusion:      gs.GetConclusion(),
+			DurationSeconds: pricing.SafeDurationSeconds(gs.GetStartedAt().Time, gs.GetCompletedAt().Time),
+		})
+	}
+
+	dJob := domain.WorkflowJob{
+		ID:               gj.GetID(),
+		RunID:            dRun.ID,
+		RunAttempt:       dRun.RunAttempt,
+		RepoID:           repo.ID,
+		WorkflowID:       dRun.WorkflowID,
+		Name:             gj.GetName(),
+		RunnerLabels:     gj.Labels,
+		RunnerName:       gj.GetRunnerName(),
+		OS:               spec.OS,
+		Arch:             spec.Arch,
+		VCPUEstimate:     spec.VCPU,
+		IsForkPR:         dRun.IsForkPR,
+		Status:           gj.GetStatus(),
+		Conclusion:       gj.GetConclusion(),
+		DurationSeconds:  durSec,
+		BilledMinutes:    billed,
+		RatePerMinUSD:    spec.RatePerMinUSD,
+		EstimatedCostUSD: float64(billed) * spec.RatePerMinUSD,
+		Steps:            steps,
+		StartedAt:        gj.GetStartedAt().Time,
+		CompletedAt:      gj.GetCompletedAt().Time,
+	}
+
+	return dJob, hasCacheStep
+}
+
+// FetchCompletedRun reads metadata and all jobs for one delivery. It never opens
+// pull requests, analyzes logs, or changes the repository. Incomplete runs must
+// not enter the post-merge cost comparison.
+func (g *LiveGitHubGateway) FetchCompletedRun(ctx context.Context, repo domain.Repository, runID int64) (domain.WorkflowRun, []domain.WorkflowJob, error) {
+	owner, name, ok := strings.Cut(repo.FullName, "/")
+	if !ok || runID <= 0 {
+		return domain.WorkflowRun{}, nil, apperr.New(apperr.CodeInvalidInput, "ghapp.FetchCompletedRun", "invalid repository or run")
+	}
+	gh, _, err := g.clientFor(repo.InstallationID)
+	if err != nil {
+		return domain.WorkflowRun{}, nil, err
+	}
+	wr, resp, err := gh.Actions.GetWorkflowRunByID(ctx, owner, name, runID)
+	g.recordRate(repo.InstallationID, resp)
+	if err != nil {
+		return domain.WorkflowRun{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchCompletedRun", "could not read the workflow run", err)
+	}
+	if wr == nil || wr.GetID() != runID || wr.GetStatus() != "completed" || IsTrimCIBotBranch(wr.GetHeadBranch()) {
+		return domain.WorkflowRun{}, nil, nil
+	}
+	run := runFromGitHub(repo, wr)
+	var jobs []domain.WorkflowJob
+	for page := 1; page != 0; {
+		result, response, err := gh.Actions.ListWorkflowJobs(ctx, owner, name, runID, &github.ListWorkflowJobsOptions{Filter: "latest", ListOptions: github.ListOptions{PerPage: 100, Page: page}})
+		g.recordRate(repo.InstallationID, response)
+		if err != nil || result == nil {
+			return domain.WorkflowRun{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchCompletedRun", "could not read all workflow jobs", err)
+		}
+		for _, gj := range result.Jobs {
+			if gj == nil || gj.GetRunID() != runID || gj.GetStatus() != "completed" || int(gj.GetRunAttempt()) != run.RunAttempt {
+				return domain.WorkflowRun{}, nil, apperr.New(apperr.CodeUpstreamGitHub, "ghapp.FetchCompletedRun", "workflow jobs changed during collection")
+			}
+			job, _ := jobFromGitHub(ctx, repo, run, gj)
+			jobs = append(jobs, job)
+		}
+		page = response.NextPage
+		if page == 0 && int(result.GetTotalCount()) != len(jobs) {
+			return domain.WorkflowRun{}, nil, apperr.New(apperr.CodeUpstreamGitHub, "ghapp.FetchCompletedRun", "incomplete job list")
+		}
+	}
+	return run, jobs, nil
 }
 
 // FetchRecentTelemetry performs a bounded, rate-limit-aware 14-day backfill of workflow runs, jobs,
@@ -295,28 +419,7 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 		if wr == nil || IsTrimCIBotBranch(wr.GetHeadBranch()) {
 			continue
 		}
-		isFork := wr.HeadRepository != nil && wr.Repository != nil && wr.HeadRepository.GetID() != wr.Repository.GetID()
-		var prNum int
-		if len(wr.PullRequests) > 0 && wr.PullRequests[0] != nil {
-			prNum = wr.PullRequests[0].GetNumber()
-		}
-		dRun := domain.WorkflowRun{
-			ID:           wr.GetID(),
-			RepoID:       repo.ID,
-			WorkflowID:   wr.GetWorkflowID(),
-			WorkflowPath: wr.GetPath(),
-			Event:        wr.GetEvent(),
-			HeadBranch:   wr.GetHeadBranch(),
-			HeadSHA:      wr.GetHeadSHA(),
-			PRNumber:     prNum,
-			IsForkPR:     isFork,
-			RunAttempt:   max(1, wr.GetRunAttempt()),
-			Status:       wr.GetStatus(),
-			Conclusion:   wr.GetConclusion(),
-			CreatedAt:    wr.GetCreatedAt().Time,
-			StartedAt:    wr.GetRunStartedAt().Time,
-			CompletedAt:  wr.GetUpdatedAt().Time,
-		}
+		dRun := runFromGitHub(repo, wr)
 		runs = append(runs, dRun)
 
 		// Check adaptive rate-limit reserve before fetching per-run jobs.
@@ -326,10 +429,10 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 
 		ghJobs, jResp, jErr := gh.Actions.ListWorkflowJobs(ctx, owner, repoName, dRun.ID, &github.ListWorkflowJobsOptions{
 			Filter:      "latest",
-			ListOptions: github.ListOptions{PerPage: 30},
+			ListOptions: github.ListOptions{PerPage: 100},
 		})
 		g.recordRate(installationID, jResp)
-		if jErr != nil || ghJobs == nil {
+		if jErr != nil || ghJobs == nil || int(ghJobs.GetTotalCount()) > len(ghJobs.Jobs) {
 			continue
 		}
 
@@ -337,54 +440,10 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 			if gj == nil {
 				continue
 			}
-			spec := pricing.ResolveRunnerSpec(ctx, gj.Labels, repo.IsPrivate, repo.Config.CustomRunnerRatesPerMin)
-			durSec := pricing.SafeDurationSeconds(gj.GetStartedAt().Time, gj.GetCompletedAt().Time)
-			billed := pricing.BilledMinutesFromSeconds(durSec)
-
-			var steps []domain.JobStep
-			hasCacheStep := false
-			for _, gs := range gj.Steps {
-				if gs == nil {
-					continue
-				}
-				sName := gs.GetName()
-				if strings.Contains(strings.ToLower(sName), "cache") || strings.Contains(strings.ToLower(sName), "setup-") {
-					hasCacheStep = true
-				}
-				steps = append(steps, domain.JobStep{
-					Number:          int(gs.GetNumber()),
-					Name:            sName,
-					Conclusion:      gs.GetConclusion(),
-					DurationSeconds: pricing.SafeDurationSeconds(gs.GetStartedAt().Time, gs.GetCompletedAt().Time),
-				})
-			}
-
-			dJob := domain.WorkflowJob{
-				ID:               gj.GetID(),
-				RunID:            dRun.ID,
-				RunAttempt:       dRun.RunAttempt,
-				RepoID:           repo.ID,
-				WorkflowID:       dRun.WorkflowID,
-				Name:             gj.GetName(),
-				RunnerLabels:     gj.Labels,
-				RunnerName:       gj.GetRunnerName(),
-				OS:               spec.OS,
-				Arch:             spec.Arch,
-				VCPUEstimate:     spec.VCPU,
-				IsForkPR:         isFork,
-				Status:           gj.GetStatus(),
-				Conclusion:       gj.GetConclusion(),
-				DurationSeconds:  durSec,
-				BilledMinutes:    billed,
-				RatePerMinUSD:    spec.RatePerMinUSD,
-				EstimatedCostUSD: float64(billed) * spec.RatePerMinUSD,
-				Steps:            steps,
-				StartedAt:        gj.GetStartedAt().Time,
-				CompletedAt:      gj.GetCompletedAt().Time,
-			}
+			dJob, hasCacheStep := jobFromGitHub(ctx, repo, dRun, gj)
 
 			// Stratified zero-disk log sampling for cache hit/miss & Tier-2 probe extraction!
-			if hasCacheStep && !isFork && sampledLogs < maxStratifiedLogs {
+			if hasCacheStep && !dRun.IsForkPR && sampledLogs < maxStratifiedLogs {
 				sampledLogs++
 				if logURL, lResp, lErr := gh.Actions.GetWorkflowJobLogs(ctx, owner, repoName, dJob.ID, 2); lErr == nil && logURL != nil {
 					g.recordRate(installationID, lResp)
@@ -431,11 +490,12 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 	}
 
 	// 3. Open PR refs for safe Cache Garbage Collection
-	openPRRefs = make(map[string]bool)
+	openPRRefs = nil
 	if prs, pResp, prErr := gh.PullRequests.List(ctx, owner, repoName, &github.PullRequestListOptions{
 		State:       "open",
 		ListOptions: github.ListOptions{PerPage: 50},
-	}); prErr == nil {
+	}); prErr == nil && pResp != nil && pResp.NextPage == 0 {
+		openPRRefs = make(map[string]bool)
 		g.recordRate(installationID, pResp)
 		for _, pr := range prs {
 			if pr != nil {

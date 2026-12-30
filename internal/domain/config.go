@@ -16,6 +16,7 @@ type RepoConfig struct {
 	MaxOpenPRs              int                   `yaml:"maxOpenPrs" json:"max_open_prs"`
 	MinMonthlySavingsUSD    float64               `yaml:"minMonthlySavingsUsd" json:"min_monthly_savings_usd"`
 	OpenAsDraftFirst        bool                  `yaml:"openAsDraftFirst" json:"open_as_draft_first"`
+	EnableAIReview          bool                  `yaml:"enableAIReview" json:"enable_ai_review"`
 	EnablePRCostGuardrail   bool                  `yaml:"enablePrCostGuardrail" json:"enable_pr_cost_guardrail"`
 	EnableCacheAutoCleaner  bool                  `yaml:"enableCacheAutoCleaner" json:"enable_cache_auto_cleaner"`
 	IgnoreWorkflows         []string              `yaml:"ignoreWorkflows" json:"ignore_workflows,omitempty"`

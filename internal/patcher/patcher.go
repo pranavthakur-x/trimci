@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"github.com/rhysd/actionlint"
@@ -245,6 +246,12 @@ func patchDuplicatePushTrigger(lines []string, pw *astutil.ParsedWorkflow, defau
 		trimmedOn := strings.TrimSpace(stripInlineComment(lines[onIdx]))
 		// Handle compact inline `on: [push, pull_request]` syntax cleanly!
 		if strings.HasPrefix(trimmedOn, "on:") && strings.Contains(trimmedOn, "[") {
+			// A compact rewrite must never silently remove dispatch or other events.
+			for _, ev := range pw.Workflow.On {
+				if ev.EventName() != "push" && ev.EventName() != "pull_request" {
+					return nil, apperr.New(apperr.CodeValidationFailed, "patcher.trigger", "additional workflow triggers require manual review")
+				}
+			}
 			comment := extractTrailingComment(lines[onIdx])
 			header := "on:"
 			if comment != "" {
@@ -310,6 +317,12 @@ func patchMissingPathFilters(lines []string, pw *astutil.ParsedWorkflow, useInte
 		onIdx := findTopLevelKeyLine(lines, "on")
 		if onIdx >= 0 && strings.Contains(stripInlineComment(lines[onIdx]), "[") {
 			// Expand inline `on: [pull_request]`
+			// A compact rewrite must never silently remove dispatch or other events.
+			for _, ev := range pw.Workflow.On {
+				if ev.EventName() != "push" && ev.EventName() != "pull_request" {
+					return nil, apperr.New(apperr.CodeValidationFailed, "patcher.trigger", "additional workflow triggers require manual review")
+				}
+			}
 			comment := extractTrailingComment(lines[onIdx])
 			header := "on:"
 			if comment != "" {
@@ -343,36 +356,80 @@ func patchMissingPathFilters(lines []string, pw *astutil.ParsedWorkflow, useInte
 		return insertAfterLine(lines, prLineIdx, insert), nil
 	}
 
-	// Edge Case #1 + Supply-Chain Allow-List Safe Fallback:
-	// Workflow contains Required Status Checks! Never use `paths-ignore` (deadlocks PR merge!),
-	// AND never inject third-party unverified marketplace actions (`dorny/paths-filter`) that violate Enterprise Allow-Lists!
-	// Use a 100% native zero-dependency POSIX git diff step!
+	// Keep required checks present. Only skip work when checkout contains the
+	// expected PR merge and Git can read the complete diff, including renames.
+	type edit struct {
+		job      *actionlint.Job
+		checkout *actionlint.ExecAction
+	}
+	invalid := func() ([]string, error) {
+		return nil, apperr.New(apperr.CodeValidationFailed, "patcher.patchMissingPathFilters", "cannot safely guard all steps in this workflow")
+	}
+	var edits []edit
 	for _, job := range pw.Workflow.Jobs {
-		if job == nil || len(job.Steps) < 2 || job.Steps[0].Pos == nil {
-			continue
+		if job == nil || len(job.Steps) < 2 || job.Environment != nil || len(job.Outputs) > 0 || job.Container != nil || job.RunsOn == nil || len(job.RunsOn.Labels) != 1 || job.RunsOn.Labels[0] == nil {
+			return invalid()
 		}
-		firstStepLine := job.Steps[0].Pos.Line - 1
-		stepIndent := leadingSpaces(lines[firstStepLine])
-		propIndent := stepIndent + "  "
-		insertAt := firstStepLine
-		if act, ok := job.Steps[0].Exec.(*actionlint.ExecAction); ok && act.Uses != nil && strings.Contains(act.Uses.Value, "actions/checkout") {
-			if len(job.Steps) > 1 && job.Steps[1].Pos != nil {
-				insertAt = job.Steps[1].Pos.Line - 1
+		runner := job.RunsOn.Labels[0].Value
+		if !strings.HasPrefix(runner, "ubuntu-") && !strings.HasPrefix(runner, "macos-") {
+			return invalid()
+		}
+		for _, step := range job.Steps {
+			if step == nil || step.Pos == nil || step.If != nil || (step.ID != nil && strings.EqualFold(step.ID.Value, "trimci_changes")) || !strings.HasPrefix(strings.TrimSpace(lines[step.Pos.Line-1]), "- ") {
+				return invalid()
 			}
 		}
-		filterStep := []string{
-			stepIndent + "- name: Detect non-doc code changes",
-			propIndent + "id: trimci_changes",
-			propIndent + "run: |",
-			propIndent + "  if git diff --name-only HEAD~1 2>/dev/null | grep -qvE '(\\.md$|^docs/)'; then",
-			propIndent + "    echo \"code=true\" >> \"$GITHUB_OUTPUT\"",
-			propIndent + "  else",
-			propIndent + "    echo \"code=false\" >> \"$GITHUB_OUTPUT\"",
-			propIndent + "  fi",
+		act, ok := job.Steps[0].Exec.(*actionlint.ExecAction)
+		if !ok || act.Uses == nil || !strings.HasPrefix(act.Uses.Value, "actions/checkout@") || act.Inputs["path"] != nil || act.Inputs["ref"] != nil || act.Inputs["repository"] != nil {
+			return invalid()
 		}
-		return insertBeforeLine(lines, insertAt, filterStep), nil
+		if fd := act.Inputs["fetch-depth"]; fd != nil && (fd.Value == nil || (fd.Value.Value != "0" && fd.Value.Value != "2")) {
+			return invalid()
+		}
+		edits = append(edits, edit{job, act})
 	}
-	return nil, apperr.New(apperr.CodeValidationFailed, "patcher.patchMissingPathFilters", "no eligible job steps for internal path filter")
+	if len(edits) == 0 {
+		return invalid()
+	}
+	// Apply bottom-up so all AST positions remain valid.
+	sort.Slice(edits, func(i, j int) bool { return edits[i].job.Pos.Line > edits[j].job.Pos.Line })
+	for _, e := range edits {
+		steps := e.job.Steps
+		for i := len(steps) - 1; i >= 1; i-- {
+			idx := steps[i].Pos.Line - 1
+			indent := leadingSpaces(lines[idx])
+			lines[idx] = indent + "  " + strings.TrimPrefix(lines[idx], indent+"- ")
+			lines = insertBeforeLine(lines, idx, []string{indent + "- if: steps.trimci_changes.outputs.docs_only != 'true'"})
+		}
+		at := steps[1].Pos.Line - 1
+		indent := leadingSpaces(lines[at])
+		guard := []string{
+			"- name: Check for documentation-only changes",
+			"  id: trimci_changes",
+			"  if: github.event_name == 'pull_request'",
+			"  env:",
+			"    BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+			"  shell: bash",
+			"  run: |",
+			`    [[ -n "$BASE_SHA" && "$(git rev-parse HEAD^1)" == "$BASE_SHA" ]] || exit 0`,
+			`    changed=$(mktemp) || exit 0`,
+			`    trap 'rm -f "$changed"' EXIT`,
+			`    git diff --name-only --no-renames -z "$BASE_SHA" HEAD -- > "$changed" || exit 0`,
+			`    [[ -s "$changed" ]] || exit 0`,
+			`    while IFS= read -r -d '' path; do`,
+			`      case "$path" in *.md|docs/*) ;; *) exit 0 ;; esac`,
+			`    done < "$changed"`,
+			`    echo "docs_only=true" >> "$GITHUB_OUTPUT"`,
+		}
+		for i := range guard {
+			guard[i] = indent + guard[i]
+		}
+		lines = insertBeforeLine(lines, at, guard)
+		if e.checkout.Inputs["fetch-depth"] == nil {
+			lines = injectActionWithInputs(lines, steps[0], e.checkout, []string{"fetch-depth: 2"})
+		}
+	}
+	return lines, nil
 }
 
 // 4. Patch MISSING_DEP_CACHE: Inject `cache: '<pm>'` into `actions/setup-*` `with:` block.

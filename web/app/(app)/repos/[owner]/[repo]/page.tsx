@@ -12,21 +12,29 @@ export default function RepoIssuesPage() {
   const params = useParams<{ owner: string; repo: string }>();
   const owner = decodeURIComponent(params.owner);
   const name = decodeURIComponent(params.repo);
-  const { dashboard, loading } = useWorkspace();
+  const { dashboard, error, loading } = useWorkspace();
   const [showDismissed, setShowDismissed] = useState(false);
 
   if (loading || !dashboard) {
-    return <div className="page-body"><p className="muted">Loading…</p></div>;
+    return (
+      <div className="page-body">
+        <p className="muted">{error || "Loading…"}</p>
+      </div>
+    );
   }
   const rv = findRepo(dashboard, owner, name);
   if (!rv) {
     return (
       <>
         <header className="page-bar">
-          <nav className="crumbs"><Link href="/app">Overview</Link></nav>
+          <nav className="crumbs">
+            <Link href="/app">Overview</Link>
+          </nav>
           <h1>Repository not found</h1>
         </header>
-        <div className="page-body"><p className="muted">That repository is not in this workspace.</p></div>
+        <div className="page-body">
+          <p className="muted">That repository is not in this workspace.</p>
+        </div>
       </>
     );
   }
@@ -46,8 +54,24 @@ export default function RepoIssuesPage() {
       <div className="page-body">
         {!groups.length && !(showDismissed && dismissed.length) ? (
           <div className="card empty-state">
-            <h2>No issues found</h2>
-            <p>The workflows in this repository look fine.</p>
+            {rv.workflow_count === 0 ? (
+              <>
+                <h2>No Actions workflows found</h2>
+                <p>
+                  TrimCI found no YAML files in <code>.github/workflows</code> on{" "}
+                  <strong>{rv.repository.default_branch}</strong>. Try an example or paste a workflow from
+                  another branch.
+                </p>
+                <Link href="/audit" className="btn btn-primary">
+                  Review a workflow
+                </Link>
+              </>
+            ) : (
+              <>
+                <h2>No findings to show</h2>
+                <p>No verified change is available in this view. Some rules need more run history.</p>
+              </>
+            )}
           </div>
         ) : (
           <div className="card issue-list">
@@ -59,14 +83,24 @@ export default function RepoIssuesPage() {
                   <span className="group-count">{g.rows.length}</span>
                 </div>
                 {g.rows.map((f) => (
-                  <Link key={f.id} className="issue-row" href={repoHref(rv.repository.full_name, `/issues/${encodeURIComponent(f.id)}`)}>
+                  <Link
+                    key={f.id}
+                    className="issue-row"
+                    href={repoHref(rv.repository.full_name, `/issues/${encodeURIComponent(f.id)}`)}
+                  >
                     <span className={`status-dot status-${f.status}`} aria-hidden="true" />
                     <div>
                       <div className="issue-title">{displayTitle(f)}</div>
                       <div className="issue-file">{workflowFile(f.workflow_path)}</div>
                     </div>
-                    <div className={`issue-save${Number(f.est_monthly_savings_usd || 0) === 0 ? " is-zero" : ""}`}>
-                      {money(f.est_monthly_savings_usd)}
+                    <div
+                      className={`issue-save${Number(f.est_monthly_savings_usd || 0) === 0 ? " is-zero" : ""}`}
+                    >
+                      {f.est_monthly_savings_usd > 0
+                        ? money(f.est_monthly_savings_usd) + "/mo"
+                        : f.est_monthly_mins_saved > 0
+                          ? f.est_monthly_mins_saved + " min/mo"
+                          : "Unpriced"}
                     </div>
                   </Link>
                 ))}
@@ -89,13 +123,23 @@ export default function RepoIssuesPage() {
               <span className="group-count">{dismissed.length}</span>
             </div>
             {dismissed.map((f) => (
-              <Link key={f.id} className="issue-row" href={repoHref(rv.repository.full_name, `/issues/${encodeURIComponent(f.id)}`)}>
+              <Link
+                key={f.id}
+                className="issue-row"
+                href={repoHref(rv.repository.full_name, `/issues/${encodeURIComponent(f.id)}`)}
+              >
                 <span className="status-dot status-ignored" aria-hidden="true" />
                 <div>
                   <div className="issue-title">{displayTitle(f)}</div>
                   <div className="issue-file">{workflowFile(f.workflow_path)}</div>
                 </div>
-                <div className="issue-save">{money(f.est_monthly_savings_usd)}</div>
+                <div className="issue-save">
+                  {f.est_monthly_savings_usd > 0
+                    ? money(f.est_monthly_savings_usd) + "/mo"
+                    : f.est_monthly_mins_saved > 0
+                      ? f.est_monthly_mins_saved + " min/mo"
+                      : "Unpriced"}
+                </div>
               </Link>
             ))}
           </div>
