@@ -1,6 +1,12 @@
 bin/
 *.patch
 .env
+.env.*
+!.env.example
+!.env.*.example
+backups/
+*.dump
+*.dump.sha256
 .trimci-app.json
 web/node_modules/
 web/.next/

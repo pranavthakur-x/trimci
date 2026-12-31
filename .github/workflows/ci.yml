@@ -1,0 +1,104 @@
+name: CI & Automated Release Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go-test-and-corpus:
+    name: Go Vet, Race Tests & Field Trial Corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: trimci
+          POSTGRES_PASSWORD: trimci_ci_password
+          POSTGRES_DB: trimci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Go vet
+        run: go vet ./...
+      - name: Go race tests (with disposable PostgreSQL)
+        env:
+          TEST_DATABASE_URL: postgres://trimci:trimci_ci_password@127.0.0.1:5432/trimci_test?sslmode=disable
+        run: go test -race -count=1 ./...
+      - name: Setup script unit tests
+        run: node --test scripts/setup-github-app.test.mjs
+      - name: Verify backup & restore shell scripts
+        run: |
+          bash -n scripts/backup-postgres.sh
+          bash -n scripts/restore-postgres.sh
+      - name: Build CLI and server binaries
+        run: make build
+      - name: Verify 27-repo Phase 1 field trial corpus (>=16/20 recall, 0 negative-control patches)
+        run: ./bin/trimci field-trial verify-corpus testdata/fieldtrial --report-out field-trial-corpus-scorecard.md
+      - name: Self-audit repository workflows (read-only)
+        run: ./bin/trimci audit-dir .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: field-trial-corpus-scorecard
+          path: field-trial-corpus-scorecard.md
+          retention-days: 7
+
+  web-lint-and-build:
+    name: Web Lint & Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        run: npm ci --prefix web
+      - name: Lint web
+        run: npm --prefix web run lint
+      - name: Build Next.js production bundle
+        run: npm --prefix web run build
+
+  container-build-check:
+    name: Container Build Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=min

@@ -91,8 +91,9 @@ type RuleDetector interface {
 
 // Engine executes all registered RuleDetectors against a workflow with per-rule tracing and circuit-breaking.
 type Engine struct {
-	detectors    []RuleDetector
-	demotedRules map[domain.RuleID]bool // Tricorder <80% acceptance circuit-breaker set
+	detectors     []RuleDetector
+	demotedRules  map[domain.RuleID]bool // Advisory-only circuit-breaker set (no Auto-PR)
+	disabledRules map[domain.RuleID]bool // Hard-blocked rules (e.g., unsafe edit detected in field trial)
 }
 
 // NewDefaultEngine constructs an Engine loaded with all 14 Wave-1 and Wave-2 deterministic detectors.
@@ -116,7 +117,8 @@ func NewDefaultEngine() *Engine {
 			&shallowCheckoutOptRule{},
 			&criticalPathParallelShardRule{},
 		},
-		demotedRules: make(map[domain.RuleID]bool),
+		demotedRules:  make(map[domain.RuleID]bool),
+		disabledRules: make(map[domain.RuleID]bool),
 	}
 }
 
@@ -131,6 +133,19 @@ func (e *Engine) SetRuleDemoted(ruleID domain.RuleID, demoted bool) {
 // IsRuleDemoted reports whether a rule has been demoted from Auto-PR to opt-in checkbox only.
 func (e *Engine) IsRuleDemoted(ruleID domain.RuleID) bool {
 	return e != nil && e.demotedRules[ruleID]
+}
+
+// SetRuleDisabled hard-blocks a rule (e.g., after an unsafe checked edit in a field trial).
+func (e *Engine) SetRuleDisabled(ruleID domain.RuleID, disabled bool) {
+	if e.disabledRules == nil {
+		e.disabledRules = make(map[domain.RuleID]bool)
+	}
+	e.disabledRules[ruleID] = disabled
+}
+
+// IsRuleDisabled reports whether a rule is disabled from emitting findings.
+func (e *Engine) IsRuleDisabled(ruleID domain.RuleID) bool {
+	return e != nil && e.disabledRules[ruleID]
 }
 
 // Analyze runs all eligible rules against a workflow, enforces repo ignore settings & edge-case deduplication,
@@ -170,7 +185,7 @@ func (e *Engine) Analyze(ctx context.Context, in *AnalysisInput) (findings []dom
 	now := time.Now().UTC()
 	for _, det := range e.detectors {
 		ruleID := det.ID()
-		if in.Repo.Config.IsRuleIgnored(ruleID) {
+		if e.IsRuleDisabled(ruleID) || in.Repo.Config.IsRuleIgnored(ruleID) {
 			continue
 		}
 

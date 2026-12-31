@@ -72,6 +72,8 @@ func (r *missingJobTimeoutRule) Detect(ctx context.Context, in *AnalysisInput) (
 			monthlyUSD = roundUSD(wastedHungUSD * scale)
 		} else if len(jobTelemetry) != 0 {
 			continue // No hung outliers observed in healthy telemetry -> zero PR spam!
+		} else if job.Environment != nil || workflowHasStatefulDeploy(pw) || isReleaseOrAuditWorkflow(in.Workflow.Path, pw) {
+			continue // Never impose an arbitrary static timeout on stateful deploy/release jobs without telemetry!
 		}
 
 		out = append(out, domain.Finding{
@@ -306,9 +308,9 @@ func (r *macOSWindowsOverkillRule) Detect(ctx context.Context, in *AnalysisInput
 }
 
 var platformSpecificTokens = []string{
-	"xcodebuild", "xcrun", "swift", "pod", "cocoapods", "fastlane", "brew",
-	"codesign", "productbuild", "hdiutil", "electron-builder", "tauri",
-	"msbuild", "powershell", "pwsh", "choco", "winget", "nuget", " candle", "iscc",
+	"xcodebuild", "xcrun", "xcpretty", "simctl", "swift", "pod", "cocoapods", "fastlane", "brew",
+	"codesign", "productbuild", "pkgbuild", "notarytool", "altool", "hdiutil", "dmgbuild", "electron-builder", "tauri",
+	"msbuild", "signtool", "powershell", "pwsh", "choco", "winget", "scoop", "nuget", "candle", "iscc",
 }
 
 func jobUsesPlatformSpecificToolchain(pw *astutil.ParsedWorkflow, jobID string, job *actionlint.Job) bool {
@@ -322,7 +324,8 @@ func jobUsesPlatformSpecificToolchain(pw *astutil.ParsedWorkflow, jobID string, 
 				u := strings.ToLower(ex.Uses.Value)
 				if strings.Contains(u, "xcode") || strings.Contains(u, "macos") ||
 					strings.Contains(u, "apple-") || strings.Contains(u, "swift") ||
-					strings.Contains(u, "msbuild") || strings.Contains(u, "windows") {
+					strings.Contains(u, "msbuild") || strings.Contains(u, "msvc") ||
+					strings.Contains(u, "visualstudio") || strings.Contains(u, "windows") {
 					return true
 				}
 			}
@@ -345,7 +348,10 @@ func jobUsesPlatformSpecificToolchain(pw *astutil.ParsedWorkflow, jobID string, 
 			}
 			joinedArgs := strings.ToLower(strings.Join(c.Args, " "))
 			if strings.Contains(joinedArgs, ".dmg") || strings.Contains(joinedArgs, ".ipa") ||
-				strings.Contains(joinedArgs, ".exe") || strings.Contains(joinedArgs, ".msi") {
+				strings.Contains(joinedArgs, ".xcworkspace") || strings.Contains(joinedArgs, ".xcodeproj") ||
+				strings.Contains(joinedArgs, ".exe") || strings.Contains(joinedArgs, ".msi") ||
+				strings.Contains(joinedArgs, ".sln") || strings.Contains(joinedArgs, "build ios") ||
+				strings.Contains(joinedArgs, "build macos") {
 				return true
 			}
 		}
@@ -428,7 +434,9 @@ func jobHasX86SpecificDependency(pw *astutil.ParsedWorkflow, jobID string, job *
 		if step != nil && step.Exec != nil {
 			if act, ok := step.Exec.(*actionlint.ExecAction); ok && act.Uses != nil {
 				u := strings.ToLower(act.Uses.Value)
-				if strings.Contains(u, "docker/build-push-action") || strings.Contains(u, "qemu") {
+				if strings.Contains(u, "docker/build-push-action") || strings.Contains(u, "qemu") ||
+					strings.Contains(u, "playwright") || strings.Contains(u, "cypress") ||
+					strings.Contains(u, "android") {
 					return true
 				}
 			}
@@ -437,7 +445,10 @@ func jobHasX86SpecificDependency(pw *astutil.ParsedWorkflow, jobID string, job *
 	for _, cmds := range pw.JobShellCommands[jobID] {
 		for _, c := range cmds {
 			joined := strings.ToLower(c.Name + " " + strings.Join(c.Args, " "))
-			if strings.Contains(joined, "amd64") || strings.Contains(joined, "x86_64") || strings.Contains(joined, "wine") {
+			if strings.Contains(joined, "amd64") || strings.Contains(joined, "x86_64") ||
+				strings.Contains(joined, "wine") || strings.Contains(joined, "playwright") ||
+				strings.Contains(joined, "cypress") || strings.Contains(joined, "puppeteer") ||
+				strings.Contains(joined, "selenium") || strings.Contains(joined, "kvm") {
 				return true
 			}
 		}
@@ -637,7 +648,10 @@ func jobUsesGitHistory(pw *astutil.ParsedWorkflow, jobID string, job *actionlint
 				u := strings.ToLower(act.Uses.Value)
 				if strings.Contains(u, "sonar") || strings.Contains(u, "codeql") ||
 					strings.Contains(u, "goreleaser") || strings.Contains(u, "semantic-release") ||
-					strings.Contains(u, "gitleaks") || strings.Contains(u, "trufflehog") {
+					strings.Contains(u, "gitleaks") || strings.Contains(u, "trufflehog") ||
+					strings.Contains(u, "changesets") || strings.Contains(u, "release-please") ||
+					strings.Contains(u, "changed-files") || strings.Contains(u, "paths-filter") ||
+					strings.Contains(u, "codecov") || strings.Contains(u, "coveralls") {
 					return true
 				}
 			}
@@ -648,7 +662,11 @@ func jobUsesGitHistory(pw *astutil.ParsedWorkflow, jobID string, job *actionlint
 			joined := strings.ToLower(c.Name + " " + strings.Join(c.Args, " "))
 			if strings.Contains(joined, "git log") || strings.Contains(joined, "git diff") ||
 				strings.Contains(joined, "git describe") || strings.Contains(joined, "git rev-list") ||
+				strings.Contains(joined, "git blame") || strings.Contains(joined, "git shortlog") ||
+				strings.Contains(joined, "git merge-base") ||
 				strings.Contains(joined, "changedsince") || strings.Contains(joined, "affected") ||
+				strings.Contains(joined, "changesets") || strings.Contains(joined, "changeset") ||
+				strings.Contains(joined, "standard-version") || strings.Contains(joined, "lerna") ||
 				strings.Contains(joined, "turbo") {
 				return true
 			}

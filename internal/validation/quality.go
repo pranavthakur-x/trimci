@@ -48,6 +48,8 @@ func (s *scan) action(name, ref string, a *actionlint.ExecAction, at Location) {
 	case "golangci/golangci-lint-action":
 		s.stacks["Go"] = true
 		s.lint = append(s.lint, at)
+	case "pre-commit/action", "pre-commit-ci/lite-action", "astral-sh/ruff-action":
+		s.lint = append(s.lint, at)
 	}
 	if cached {
 		s.caches = append(s.caches, at)
@@ -58,9 +60,21 @@ func (s *scan) action(name, ref string, a *actionlint.ExecAction, at Location) {
 // Its return value indicates an explicit publishing operation.
 func (s *scan) command(cmd astutil.ShellCommand, at Location) bool {
 	name, args := cmd.Name, cmd.Args
-	if len(args) > 0 && (name == "npx" || name == "uv" && args[0] == "run") {
-		if name == "uv" {
+	// Unwrap runner prefixes (uv run --no-sync ..., poetry run ..., npx ..., pnpm exec ...)
+	// skipping any runner flags before the target command.
+	if len(args) > 0 && (name == "npx" ||
+		((name == "uv" || name == "poetry" || name == "pdm" || name == "hatch" || name == "pipenv") && args[0] == "run") ||
+		((name == "pnpm" || name == "yarn" || name == "bundle") && args[0] == "exec")) {
+		if name != "npx" {
 			args = args[1:]
+		}
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			flag := args[0]
+			args = args[1:]
+			// Skip value argument for common two-token runner flags like --group tests, --python 3.12, --extra all.
+			if !strings.Contains(flag, "=") && len(args) > 1 && isValueRunnerFlag(flag) {
+				args = args[1:]
+			}
 		}
 		if len(args) > 0 {
 			name, args = args[0], args[1:]
@@ -105,12 +119,21 @@ func (s *scan) command(cmd astutil.ShellCommand, at Location) bool {
 	case "eslint", "tsc", "biome":
 		s.stacks["Node.js"] = true
 		lint = true
-	case "pytest", "unittest":
+	case "pytest", "unittest", "tox", "nox":
 		s.stacks["Python"] = true
 		test = true
-	case "ruff", "mypy", "flake8":
+	case "ruff", "mypy", "flake8", "pyright", "basedpyright":
 		s.stacks["Python"] = true
 		lint = name != "ruff" || op == "check"
+	case "pre-commit", "prek":
+		lint = true
+	case "bash", "sh":
+		if strings.Contains(strings.ToLower(op), "test") {
+			test = true
+		}
+		if strings.Contains(strings.ToLower(op), "lint") || strings.Contains(strings.ToLower(op), "format") {
+			lint = true
+		}
 	case "pip", "pip3", "poetry":
 		s.stacks["Python"] = true
 		publish = op == "publish"
@@ -143,6 +166,15 @@ func (s *scan) command(cmd astutil.ShellCommand, at Location) bool {
 		s.security = append(s.security, at)
 	}
 	return publish && !slices.Contains(args, "--dry-run")
+}
+
+func isValueRunnerFlag(flag string) bool {
+	switch flag {
+	case "--group", "--extra", "--python", "--with", "--with-editable", "--directory", "--project", "--env-file", "-p", "-e", "-C":
+		return true
+	default:
+		return false
+	}
 }
 
 func simpleInstallFlags(args []string) bool {

@@ -57,11 +57,26 @@ type Queue interface {
 // HandlerFunc executes a claimed background job with the originating RequestID restored in ctx.
 type HandlerFunc func(ctx context.Context, job *Job) error
 
+// QueueStats summarizes current job states for health checks, metrics, and dead-letter alerting.
+type QueueStats struct {
+	Available int64 `json:"available"`
+	Running   int64 `json:"running"`
+	Completed int64 `json:"completed"`
+	Dead      int64 `json:"dead"`
+}
+
+// StatsProvider is optionally implemented by Queue backends to report queue depth and dead jobs.
+type StatsProvider interface {
+	Stats(ctx context.Context) (QueueStats, error)
+}
+
 // WorkerPool polls a Queue concurrently and dispatches jobs to registered typed handlers.
 type WorkerPool struct {
 	q        Queue
 	handlers map[JobKind]HandlerFunc
 	pollIntv time.Duration
+	metrics  *obs.Metrics
+	alerts   *obs.AlertNotifier
 }
 
 // NewWorkerPool builds a multi-goroutine background job processor.
@@ -73,7 +88,13 @@ func NewWorkerPool(q Queue, pollInterval time.Duration) *WorkerPool {
 		q:        q,
 		handlers: make(map[JobKind]HandlerFunc),
 		pollIntv: pollInterval,
+		metrics:  obs.DefaultMetrics(),
 	}
+}
+
+// SetAlertNotifier configures an operational alert sink for dead-lettered background jobs.
+func (wp *WorkerPool) SetAlertNotifier(a *obs.AlertNotifier) {
+	wp.alerts = a
 }
 
 // Register binds a JobKind to its HandlerFunc.
@@ -114,15 +135,32 @@ func (wp *WorkerPool) ProcessOne(ctx context.Context) (processed bool, err error
 	execErr = invokeHandlerSafely(jobCtx, h, job)
 	if execErr == nil {
 		_ = wp.q.Complete(jobCtx, job.ID)
+		if wp.metrics != nil {
+			wp.metrics.RecordQueueJob(string(job.Kind), "completed")
+		}
 		return true, nil
 	}
 
 	var retryDelay time.Duration
+	isDead := job.Attempt >= job.MaxAttempts
 	if !apperr.CodeOf(execErr).IsRetryable() {
 		// Non-retryable validation errors fast-track to dead state.
 		retryDelay = -1
+		isDead = true
 	}
 	_ = wp.q.Fail(jobCtx, job.ID, execErr, retryDelay)
+	if wp.metrics != nil {
+		if isDead {
+			wp.metrics.RecordQueueJob(string(job.Kind), "dead")
+		} else {
+			wp.metrics.RecordQueueJob(string(job.Kind), "failed")
+		}
+	}
+	if isDead && wp.alerts != nil {
+		wp.alerts.Notify(jobCtx, obs.AlertWarning, "queue_job_dead", "dead:"+string(job.Kind),
+			"Background job dead-lettered ("+string(job.Kind)+")",
+			fmt.Sprintf("job=%s attempt=%d/%d err=%s", job.ID, job.Attempt, job.MaxAttempts, execErr.Error()))
+	}
 	return true, execErr
 }
 
@@ -307,6 +345,26 @@ func (mq *MemoryQueue) InspectJob(jobID string) (Job, bool) {
 	return Job{}, false
 }
 
+// Stats returns counts of jobs by state.
+func (mq *MemoryQueue) Stats(_ context.Context) (QueueStats, error) {
+	mq.mu.Lock()
+	defer mq.mu.Unlock()
+	var s QueueStats
+	for _, j := range mq.jobs {
+		switch j.State {
+		case "available":
+			s.Available++
+		case "running":
+			s.Running++
+		case "completed":
+			s.Completed++
+		case "dead":
+			s.Dead++
+		}
+	}
+	return s, nil
+}
+
 // ============================================================================
 // Adapter 2: PostgresQueue (`FOR UPDATE SKIP LOCKED` Transactional Queue)
 // ============================================================================
@@ -412,6 +470,34 @@ func (pq *PostgresQueue) ReapStuckJobs(ctx context.Context, stuckBefore time.Tim
 		return 0, apperr.Wrap(apperr.CodeInternal, "queue.PostgresQueue.ReapStuckJobs", "reap query failed", qErr)
 	}
 	return int(tag.RowsAffected()), nil
+}
+
+// Stats returns counts of Postgres queue jobs grouped by state.
+func (pq *PostgresQueue) Stats(ctx context.Context) (QueueStats, error) {
+	var s QueueStats
+	rows, err := pq.pool.Query(ctx, `SELECT state, COUNT(*) FROM job_queue GROUP BY state`)
+	if err != nil {
+		return s, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var cnt int64
+		if scanErr := rows.Scan(&st, &cnt); scanErr != nil {
+			return s, scanErr
+		}
+		switch st {
+		case "available":
+			s.Available = cnt
+		case "running":
+			s.Running = cnt
+		case "completed":
+			s.Completed = cnt
+		case "dead":
+			s.Dead = cnt
+		}
+	}
+	return s, rows.Err()
 }
 
 func computeExponentialBackoff(attempt int) time.Duration {

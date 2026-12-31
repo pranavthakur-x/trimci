@@ -1,0 +1,95 @@
+name: Release Verification & Staging Gate
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: 'Target deployment environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Automated Release Checks & Artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Run full release test suite
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          node --test scripts/setup-github-app.test.mjs
+          npm ci --prefix web
+          npm --prefix web run lint
+          npm --prefix web run build
+      - name: Build release binaries & verify field trial corpus
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/trimci-linux-amd64 ./cmd/trimci
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/trimci-linux-arm64 ./cmd/trimci
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/trimci-server-linux-amd64 ./cmd/trimci-server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/trimci-server-linux-arm64 ./cmd/trimci-server
+          ./dist/trimci-linux-amd64 field-trial verify-corpus testdata/fieldtrial
+          (cd dist && sha256sum trimci-* > SHA256SUMS)
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/trimci-*'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+          retention-days: 30
+
+  staging-smoke-gate:
+    name: Staging Readiness Gate
+    needs: [verify-and-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate staging compose configuration
+        env:
+          POSTGRES_PASSWORD: ci_placeholder_password
+          SESSION_SECRET: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          PUBLIC_BASE_URL: https://staging.trimci.example.com
+        run: docker compose -f docker-compose.staging.yml config >/dev/null
+      - name: Smoke-check live staging readiness endpoint (when STAGING_BASE_URL configured)
+        env:
+          STAGING_BASE_URL: ${{ vars.STAGING_BASE_URL }}
+        run: |
+          if [ -n "$STAGING_BASE_URL" ]; then
+            curl -fsS --max-time 10 "${STAGING_BASE_URL%/}/healthz"
+            curl -fsS --max-time 10 "${STAGING_BASE_URL%/}/readyz"
+          else
+            echo "STAGING_BASE_URL not configured; compose validation passed."
+          fi

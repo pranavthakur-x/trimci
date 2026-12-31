@@ -31,6 +31,23 @@ import (
 )
 
 func main() {
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "-healthcheck" || os.Args[1] == "--healthcheck") {
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Get("http://127.0.0.1:" + port + "/readyz")
+		if err != nil {
+			os.Exit(1)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	logger := obs.NewJSONLogger(os.Stdout, slog.LevelInfo)
 	obs.SetDefaultLogger(logger)
 
@@ -38,11 +55,6 @@ func main() {
 	defer stop()
 
 	bootCtx, bootSpan := obs.StartSpan(rootCtx, "server.Bootstrap")
-
-	port := strings.TrimSpace(os.Getenv("PORT"))
-	if port == "" {
-		port = "8080"
-	}
 
 	var st store.Store
 	var jq queue.Queue
@@ -84,9 +96,12 @@ func main() {
 	orch := ghapp.NewOrchestrator(st, gw, ae, pe, ct)
 	orch.SetReviewer(assist.Client{APIKey: os.Getenv("OPENAI_API_KEY"), BaseURL: os.Getenv("OPENAI_BASE_URL"), Model: os.Getenv("OPENAI_MODEL")})
 
+	alerts := obs.NewAlertNotifier(os.Getenv("TRIMCI_ALERT_WEBHOOK_URL"), os.Getenv("TRIMCI_ENV"), 5*time.Minute)
+
 	teamService := teams.New(st)
 	// Register durable async queue worker handlers
 	wp := queue.NewWorkerPool(jq, 250*time.Millisecond)
+	wp.SetAlertNotifier(alerts)
 	wp.Register(queue.JobRepoBackfillAndAudit, func(ctx context.Context, job *queue.Job) (retErr error) {
 		var p web.BackfillJobPayload
 		if err := json.Unmarshal(job.Payload, &p); err != nil {
@@ -274,6 +289,8 @@ func main() {
 		StripeSecretKey:       os.Getenv("STRIPE_SECRET_KEY"),
 		StripePriceCredits:    os.Getenv("STRIPE_PRICE_CREDITS"),
 		PublicBaseURL:         os.Getenv("PUBLIC_BASE_URL"),
+		MetricsToken:          os.Getenv("TRIMCI_METRICS_TOKEN"),
+		Alerts:                alerts,
 		OpenAIAPIKey:          os.Getenv("OPENAI_API_KEY"),
 		OpenAIBaseURL:         os.Getenv("OPENAI_BASE_URL"),
 		OpenAIModel:           os.Getenv("OPENAI_MODEL"),
@@ -305,7 +322,7 @@ func main() {
 
 	go wp.Run(rootCtx, 4)
 
-	// Periodic self-healing janitor: wakes expired 30-day snoozes, expires zombie Draft PRs, and reaps stuck queue jobs.
+	// Periodic self-healing janitor: wakes expired 30-day snoozes, expires zombie Draft PRs, prunes expired sessions, and reaps stuck queue jobs.
 	go func() {
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
@@ -315,8 +332,20 @@ func main() {
 				return
 			case now := <-ticker.C:
 				_, _ = janitor.RunMaintenanceSweep(rootCtx, st, jq, now.UTC())
+				webSrv.PruneExpiredSessions(rootCtx)
 				if _, err := teamService.ReconcileOrphanScans(rootCtx, now.UTC().Add(-15*time.Minute)); err != nil {
 					logger.Error("scan reconciliation failed", slog.Any("error", err))
+					alerts.Notify(rootCtx, obs.AlertCritical, "scan_reconcile_failed", "scan_reconcile_failed", "Orphan scan credit reconciliation failed", err.Error())
+				}
+				if sp, ok := jq.(queue.StatsProvider); ok {
+					if qs, err := sp.Stats(rootCtx); err == nil {
+						obs.DefaultMetrics().SetQueueDeadCurrent(qs.Dead)
+						if qs.Dead > 0 {
+							alerts.Notify(rootCtx, obs.AlertWarning, "queue_dead_jobs", "queue_dead_jobs",
+								"Dead-letter background jobs present",
+								fmt.Sprintf("dead=%d available=%d running=%d", qs.Dead, qs.Available, qs.Running))
+						}
+					}
 				}
 			}
 		}

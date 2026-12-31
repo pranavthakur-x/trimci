@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/rhysd/actionlint"
@@ -44,6 +45,9 @@ func (r *duplicatePushPRTriggerRule) Detect(ctx context.Context, in *AnalysisInp
 		}
 	}
 	if pushEv.Tags != nil && !pushEv.Tags.IsEmpty() && (pushEv.Branches == nil || pushEv.Branches.IsEmpty()) {
+		return nil, nil
+	}
+	if len(in.Runs) == 0 && (workflowHasStatefulDeploy(pw) || isReleaseOrAuditWorkflow(in.Workflow.Path, pw)) {
 		return nil, nil
 	}
 
@@ -466,6 +470,14 @@ func detectUncachedSetupOrInstall(pw *astutil.ParsedWorkflow, jobID string, job 
 						return "poetry", idx, "poetry.lock", true
 					}
 				}
+			case "mvn", "./mvnw":
+				if idx, hasSetup := setupActions["java"]; hasSetup && repoHasLockfile(repo, "pom.xml", true) {
+					return "maven", idx, "pom.xml", true
+				}
+			case "gradle", "./gradlew":
+				if idx, hasSetup := setupActions["java"]; hasSetup && (repoHasLockfile(repo, "build.gradle", true) || repoHasLockfile(repo, "build.gradle.kts", true)) {
+					return "gradle", idx, "build.gradle", true
+				}
 
 			}
 		}
@@ -556,6 +568,7 @@ func (r *brokenOrThrashingCacheRule) Detect(ctx context.Context, in *AnalysisInp
 						hasMatrixCollision = true
 					}
 				}
+				sort.Strings(matrixAxes)
 			}
 
 			// Check 5c (Edge Case #5): Orphaned PR-only cache (never runs on default branch to warm shared cache)

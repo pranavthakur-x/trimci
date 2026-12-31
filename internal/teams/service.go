@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/mail"
 	"os"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/store"
 )
 
@@ -51,6 +53,43 @@ type Invite struct {
 	Status    string    `json:"status"`
 	Hash      string    `json:"hash,omitempty"`
 }
+
+// CreditEntry is an immutable audit-ledger record for every workspace credit mutation.
+type CreditEntry struct {
+	Key          string    `json:"key"`
+	Kind         string    `json:"kind"` // initial | grant | stripe_grant | debit | refund | stripe_refund | stripe_dispute
+	Delta        int64     `json:"delta"`
+	BalanceAfter int64     `json:"balance_after"`
+	Ref          string    `json:"ref,omitempty"`
+	Note         string    `json:"note,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// StripePayment tracks an attributed Stripe Checkout purchase so full/partial refunds and
+// charge disputes reconcile credits accurately and idempotently.
+type StripePayment struct {
+	SessionID          string    `json:"session_id"`
+	PaymentIntentID    string    `json:"payment_intent_id,omitempty"`
+	ChargeID           string    `json:"charge_id,omitempty"`
+	WorkspaceID        string    `json:"workspace_id"`
+	Credits            int64     `json:"credits"`
+	AmountCents        int64     `json:"amount_cents"`
+	RefundedCents      int64     `json:"refunded_cents"`
+	RefundedCredits    int64     `json:"refunded_credits"`
+	UnrecoveredCredits int64     `json:"unrecovered_credits,omitempty"`
+	Disputed           bool      `json:"disputed,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// RefundOutcome reports the exact credit accounting effect of a Stripe refund or dispute webhook.
+type RefundOutcome struct {
+	WorkspaceID        string `json:"workspace_id"`
+	CreditsDeducted    int64  `json:"credits_deducted"`
+	UnrecoveredCredits int64  `json:"unrecovered_credits"`
+	Duplicate          bool   `json:"duplicate"`
+}
+
 type workspace struct {
 	ID            string
 	Name          string
@@ -58,6 +97,7 @@ type workspace struct {
 	Members       map[int64]Member
 	Invites       map[string]Invite
 	Transactions  map[string]int64
+	Ledger        []CreditEntry
 	ScanClaims    map[int64]string
 	ScanClaimedAt map[int64]time.Time
 	PRClaims      map[string]string
@@ -65,6 +105,52 @@ type workspace struct {
 type state struct {
 	Workspaces map[string]*workspace
 	Repos      map[int64]string
+	Payments   map[string]*StripePayment
+}
+
+func appendLedger(w *workspace, key, kind string, delta int64, ref, note string) {
+	// If migrating a pre-ledger workspace, seed its opening balance BEFORE the new delta was applied.
+	if len(w.Ledger) == 0 {
+		priorBalance := w.Credits - delta
+		if priorBalance != 0 {
+			w.Ledger = append(w.Ledger, CreditEntry{
+				Key:          "opening_balance:" + w.ID,
+				Kind:         "opening_balance",
+				Delta:        priorBalance,
+				BalanceAfter: priorBalance,
+				Ref:          w.ID,
+				Note:         "migrated pre-ledger workspace balance",
+				CreatedAt:    time.Now().UTC(),
+			})
+		}
+	}
+	w.Ledger = append(w.Ledger, CreditEntry{
+		Key:          key,
+		Kind:         kind,
+		Delta:        delta,
+		BalanceAfter: w.Credits,
+		Ref:          ref,
+		Note:         note,
+		CreatedAt:    time.Now().UTC(),
+	})
+}
+
+func ceilProportionalCredits(totalCredits, refundedCents, totalCents int64) int64 {
+	if totalCredits <= 0 || refundedCents <= 0 || totalCents <= 0 {
+		return 0
+	}
+	if refundedCents >= totalCents {
+		return totalCredits
+	}
+	// Overflow-safe ceil((totalCredits * refundedCents) / totalCents) using arbitrary-precision big.Int.
+	num := new(big.Int).Mul(big.NewInt(totalCredits), big.NewInt(refundedCents))
+	den := big.NewInt(totalCents)
+	num.Add(num, new(big.Int).Sub(den, big.NewInt(1)))
+	quo := new(big.Int).Quo(num, den)
+	if !quo.IsInt64() || quo.Int64() > totalCredits {
+		return totalCredits
+	}
+	return quo.Int64()
 }
 type Service struct {
 	mu      sync.Mutex
@@ -78,7 +164,7 @@ func New(st store.Store) *Service {
 	if n < 0 {
 		n = 0
 	}
-	s := &Service{data: state{Workspaces: map[string]*workspace{}, Repos: map[int64]string{}}, initial: n}
+	s := &Service{data: state{Workspaces: map[string]*workspace{}, Repos: map[int64]string{}, Payments: map[string]*StripePayment{}}, initial: n}
 	if p, ok := st.(interface{ Pool() *pgxpool.Pool }); ok {
 		s.pool = p.Pool()
 	}
@@ -117,6 +203,9 @@ func (s *Service) update(ctx context.Context, f func(*state) error) error {
 	}
 	if d.Repos == nil {
 		d.Repos = map[int64]string{}
+	}
+	if d.Payments == nil {
+		d.Payments = map[string]*StripePayment{}
 	}
 	if err = f(&d); err != nil {
 		return err
@@ -170,6 +259,9 @@ func (s *Service) Create(ctx context.Context, i Identity, name string) (Access, 
 	var out Access
 	err = s.update(ctx, func(d *state) error {
 		w := &workspace{ID: id, Name: name, Credits: s.initial, Members: map[int64]Member{i.ID: {i.ID, i.Login, "owner"}}, Invites: map[string]Invite{}, Transactions: map[string]int64{}}
+		if s.initial > 0 {
+			appendLedger(w, "initial:"+id, "initial", s.initial, id, "workspace initial credits")
+		}
 		d.Workspaces[id] = w
 		out, _ = access(w, i.ID)
 		return nil
@@ -419,6 +511,22 @@ func (s *Service) credit(ctx context.Context, id string, amount int64, key strin
 		}
 		w.Credits += delta
 		w.Transactions[key] = delta
+		kind := "grant"
+		if debit {
+			kind = "debit"
+			obs.DefaultMetrics().RecordCreditsDebited(amount)
+		} else {
+			if strings.HasPrefix(key, "stripe:") {
+				kind = "stripe_grant"
+				obs.DefaultMetrics().RecordCreditsGranted(amount)
+			} else if strings.Contains(key, "refund") {
+				kind = "refund"
+				obs.DefaultMetrics().RecordCreditsRefunded(amount)
+			} else {
+				obs.DefaultMetrics().RecordCreditsGranted(amount)
+			}
+		}
+		appendLedger(w, key, kind, delta, key, "")
 		return nil
 	})
 }
@@ -531,6 +639,10 @@ func (s *Service) BindAndDebit(ctx context.Context, id string, repos []int64, sc
 		}
 		w.Credits -= amount
 		w.Transactions[key] = -amount
+		if amount > 0 {
+			obs.DefaultMetrics().RecordCreditsDebited(amount)
+			appendLedger(w, key, "debit", -amount, key, "repository initial scan")
+		}
 		return nil
 	})
 }
@@ -555,7 +667,10 @@ func (s *Service) FinishScan(ctx context.Context, id string, repo int64, key str
 			if w.Transactions == nil {
 				w.Transactions = map[string]int64{}
 			}
-			w.Transactions[fmt.Sprintf("scan-refund:%s:%d", key, repo)] = 1
+			rKey := fmt.Sprintf("scan-refund:%s:%d", key, repo)
+			w.Transactions[rKey] = 1
+			obs.DefaultMetrics().RecordCreditsRefunded(1)
+			appendLedger(w, rKey, "refund", 1, key, "failed scan automatic refund")
 		}
 		return nil
 	})
@@ -645,6 +760,12 @@ func (s *Service) ReservePR(ctx context.Context, id, key, job string) (bool, err
 		}
 		w.Credits--
 		w.PRClaims[key] = job
+		if w.Transactions == nil {
+			w.Transactions = map[string]int64{}
+		}
+		w.Transactions["pr-debit:"+key] = -1
+		obs.DefaultMetrics().RecordCreditsDebited(1)
+		appendLedger(w, "pr-debit:"+key, "debit", -1, key, "PR cost check")
 		process = true
 		return nil
 	})
@@ -664,6 +785,13 @@ func (s *Service) FinishPR(ctx context.Context, id, key, job string, refund bool
 				return ErrInvalid
 			}
 			w.Credits++
+			if w.Transactions == nil {
+				w.Transactions = map[string]int64{}
+			}
+			rKey := "pr-refund:" + key
+			w.Transactions[rKey] = 1
+			obs.DefaultMetrics().RecordCreditsRefunded(1)
+			appendLedger(w, rKey, "refund", 1, key, "PR check automatic refund")
 		}
 		w.PRClaims[key] = "complete"
 		return nil
@@ -723,7 +851,10 @@ func (s *Service) ReconcileOrphanScans(ctx context.Context, cutoff time.Time) (i
 			if w.Transactions == nil {
 				w.Transactions = map[string]int64{}
 			}
-			w.Transactions[fmt.Sprintf("scan-refund:%s:%d", key, repo)] = 1
+			rKey := fmt.Sprintf("scan-refund:%s:%d", key, repo)
+			w.Transactions[rKey] = 1
+			obs.DefaultMetrics().RecordCreditsRefunded(1)
+			appendLedger(w, rKey, "refund", 1, key, "orphan scan reconciliation refund")
 			if _, err = tx.Exec(ctx, `UPDATE repositories SET backfill_status='failed' WHERE id=$1 AND backfill_status='scanning'`, repo); err != nil {
 				return 0, err
 			}
@@ -744,4 +875,253 @@ func (s *Service) ReconcileOrphanScans(ctx context.Context, cutoff time.Time) (i
 		return 0, err
 	}
 	return count, nil
+}
+
+// RecordStripeGrant idempotently grants credits for a verified Stripe Checkout Session and
+// records the PaymentIntent attribution so future partial/full refunds or disputes reconcile accurately.
+func (s *Service) RecordStripeGrant(ctx context.Context, workspaceID string, credits int64, sessionID, paymentIntentID string, amountCents int64) (duplicate bool, err error) {
+	if credits <= 0 || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(workspaceID) == "" {
+		return false, ErrInvalid
+	}
+	txKey := "stripe:" + sessionID
+	err = s.update(ctx, func(d *state) error {
+		w := d.Workspaces[workspaceID]
+		if w == nil {
+			return ErrNotFound
+		}
+		if w.Transactions == nil {
+			w.Transactions = map[string]int64{}
+		}
+		if d.Payments == nil {
+			d.Payments = map[string]*StripePayment{}
+		}
+		if old, ok := w.Transactions[txKey]; ok {
+			if old != credits {
+				return ErrConflict
+			}
+			duplicate = true
+			if paymentIntentID != "" {
+				if p := d.Payments[paymentIntentID]; p == nil {
+					now := time.Now().UTC()
+					d.Payments[paymentIntentID] = &StripePayment{
+						SessionID:       sessionID,
+						PaymentIntentID: paymentIntentID,
+						WorkspaceID:     workspaceID,
+						Credits:         credits,
+						AmountCents:     amountCents,
+						CreatedAt:       now,
+						UpdatedAt:       now,
+					}
+				}
+			}
+			return nil
+		}
+		if w.Credits > math.MaxInt64-credits {
+			return ErrInvalid
+		}
+		w.Credits += credits
+		w.Transactions[txKey] = credits
+		obs.DefaultMetrics().RecordCreditsGranted(credits)
+		appendLedger(w, txKey, "stripe_grant", credits, sessionID, "Stripe checkout credit pack")
+
+		now := time.Now().UTC()
+		rec := &StripePayment{
+			SessionID:       sessionID,
+			PaymentIntentID: paymentIntentID,
+			WorkspaceID:     workspaceID,
+			Credits:         credits,
+			AmountCents:     amountCents,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		payKey := paymentIntentID
+		if payKey == "" {
+			payKey = sessionID
+		}
+		d.Payments[payKey] = rec
+		return nil
+	})
+	return duplicate, err
+}
+
+// RefundStripePayment idempotently reconciles a Stripe charge.refunded (full or partial) or
+// charge.dispute.created event against the attributed workspace's credit balance and ledger.
+func (s *Service) RefundStripePayment(ctx context.Context, paymentIntentID, chargeID, eventKey string, refundedCents, totalCents int64, workspaceHint string, creditsHint int64, isDispute bool) (RefundOutcome, error) {
+	if strings.TrimSpace(eventKey) == "" {
+		return RefundOutcome{}, ErrInvalid
+	}
+	var out RefundOutcome
+	err := s.update(ctx, func(d *state) error {
+		if d.Payments == nil {
+			d.Payments = map[string]*StripePayment{}
+		}
+		var rec *StripePayment
+		if paymentIntentID != "" {
+			rec = d.Payments[paymentIntentID]
+		}
+		if rec == nil && chargeID != "" {
+			for _, candidate := range d.Payments {
+				if candidate.ChargeID == chargeID {
+					rec = candidate
+					break
+				}
+			}
+		}
+		if rec == nil {
+			if workspaceHint == "" || creditsHint <= 0 {
+				return ErrNotFound
+			}
+			now := time.Now().UTC()
+			rec = &StripePayment{
+				PaymentIntentID: paymentIntentID,
+				ChargeID:        chargeID,
+				WorkspaceID:     workspaceHint,
+				Credits:         creditsHint,
+				AmountCents:     totalCents,
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
+			key := paymentIntentID
+			if key == "" {
+				key = chargeID
+			}
+			if key == "" {
+				key = eventKey
+			}
+			d.Payments[key] = rec
+		}
+		if chargeID != "" && rec.ChargeID == "" {
+			rec.ChargeID = chargeID
+		}
+		if totalCents > 0 && rec.AmountCents <= 0 {
+			rec.AmountCents = totalCents
+		}
+
+		w := d.Workspaces[rec.WorkspaceID]
+		if w == nil {
+			return ErrNotFound
+		}
+		if w.Transactions == nil {
+			w.Transactions = map[string]int64{}
+		}
+		out.WorkspaceID = w.ID
+
+		prefix := "stripe-refund:"
+		kind := "stripe_refund"
+		note := "Stripe charge refund"
+		if isDispute {
+			prefix = "stripe-dispute:"
+			kind = "stripe_dispute"
+			note = "Stripe charge dispute clawback"
+		}
+		txKey := prefix + eventKey
+		if _, exists := w.Transactions[txKey]; exists {
+			out.Duplicate = true
+			return nil
+		}
+
+		effectiveTotal := rec.AmountCents
+		if totalCents > 0 {
+			effectiveTotal = totalCents
+		}
+		targetRefundedCredits := rec.Credits
+		if !isDispute && effectiveTotal > 0 && refundedCents >= 0 && refundedCents < effectiveTotal {
+			targetRefundedCredits = ceilProportionalCredits(rec.Credits, refundedCents, effectiveTotal)
+		}
+		if !isDispute && refundedCents <= 0 && effectiveTotal > 0 {
+			targetRefundedCredits = 0
+		}
+
+		incremental := targetRefundedCredits - rec.RefundedCredits
+		if incremental <= 0 {
+			w.Transactions[txKey] = 0
+			out.Duplicate = true
+			return nil
+		}
+
+		deducted := incremental
+		unrecovered := int64(0)
+		if w.Credits < deducted {
+			unrecovered = deducted - w.Credits
+			deducted = w.Credits
+		}
+		w.Credits -= deducted
+		w.Transactions[txKey] = -deducted
+
+		if refundedCents > rec.RefundedCents {
+			rec.RefundedCents = refundedCents
+		}
+		rec.RefundedCredits += incremental
+		rec.UnrecoveredCredits += unrecovered
+		if isDispute {
+			rec.Disputed = true
+		}
+		rec.UpdatedAt = time.Now().UTC()
+
+		if unrecovered > 0 {
+			note = fmt.Sprintf("%s (requested=%d, deducted=%d, unrecovered=%d)", note, incremental, deducted, unrecovered)
+		}
+		ref := paymentIntentID
+		if ref == "" {
+			ref = chargeID
+		}
+		appendLedger(w, txKey, kind, -deducted, ref, note)
+		if deducted > 0 {
+			obs.DefaultMetrics().RecordCreditsRefunded(deducted)
+		}
+		out.CreditsDeducted = deducted
+		out.UnrecoveredCredits = unrecovered
+		return nil
+	})
+	return out, err
+}
+
+// Ledger returns the chronological credit audit trail and current balance for a workspace.
+func (s *Service) Ledger(ctx context.Context, workspaceID string) ([]CreditEntry, int64, error) {
+	var entries []CreditEntry
+	var balance int64
+	err := s.read(ctx, func(d *state) error {
+		w := d.Workspaces[workspaceID]
+		if w == nil {
+			return ErrNotFound
+		}
+		balance = w.Credits
+		if len(w.Ledger) == 0 && w.Credits != 0 {
+			entries = []CreditEntry{{
+				Key:          "opening_balance:" + w.ID,
+				Kind:         "opening_balance",
+				Delta:        w.Credits,
+				BalanceAfter: w.Credits,
+				Ref:          w.ID,
+				Note:         "migrated pre-ledger workspace balance",
+			}}
+			return nil
+		}
+		entries = make([]CreditEntry, len(w.Ledger))
+		copy(entries, w.Ledger)
+		return nil
+	})
+	return entries, balance, err
+}
+
+// VerifyAccounting validates that the sum of all ledger deltas equals the workspace's live balance.
+func (s *Service) VerifyAccounting(ctx context.Context, workspaceID string) (balance int64, ledgerSum int64, balanced bool, err error) {
+	err = s.read(ctx, func(d *state) error {
+		w := d.Workspaces[workspaceID]
+		if w == nil {
+			return ErrNotFound
+		}
+		balance = w.Credits
+		if len(w.Ledger) == 0 && w.Credits != 0 {
+			ledgerSum = w.Credits
+			balanced = true
+			return nil
+		}
+		for _, e := range w.Ledger {
+			ledgerSum += e.Delta
+		}
+		balanced = balance == ledgerSum
+		return nil
+	})
+	return balance, ledgerSum, balanced, err
 }

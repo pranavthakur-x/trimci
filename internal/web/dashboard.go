@@ -314,7 +314,8 @@ func (s *Server) handleAPIFirewallEvaluate(w http.ResponseWriter, r *http.Reques
 		writeAppError(w, err)
 		return
 	}
-	if !s.chargeTeam(w, r, active, 1) {
+	refund, ok := s.chargeTeam(w, r, active, 1)
+	if !ok {
 		return
 	}
 	repo := domain.Repository{
@@ -325,6 +326,9 @@ func (s *Server) handleAPIFirewallEvaluate(w http.ResponseWriter, r *http.Reques
 	}
 	rep, gErr := firewall.Compare(r.Context(), repo, ".github/workflows/ci.yml", []byte(req.BeforeYAML), []byte(req.AfterYAML), req.Scenario)
 	if gErr != nil {
+		if refund != nil {
+			refund()
+		}
 		writeAppError(w, gErr)
 		return
 	}

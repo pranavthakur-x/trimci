@@ -1,0 +1,1070 @@
+{
+  "name": "TrimCI Phase 1 26-Repository Validation Corpus (20 Known Cases + 6 Negative Controls)",
+  "repositories": [
+    {
+      "name": "acme/go-api",
+      "dir": "repos/01-go-api",
+      "source_sha": "a100000000000000000000000000000000000001",
+      "is_private": true
+    },
+    {
+      "name": "acme/node-web",
+      "dir": "repos/02-node-web",
+      "source_sha": "a100000000000000000000000000000000000002",
+      "is_private": true
+    },
+    {
+      "name": "acme/python-ml",
+      "dir": "repos/03-python-ml",
+      "source_sha": "a100000000000000000000000000000000000003",
+      "is_private": true
+    },
+    {
+      "name": "acme/rust-engine",
+      "dir": "repos/04-rust-engine",
+      "source_sha": "a100000000000000000000000000000000000004",
+      "is_private": true
+    },
+    {
+      "name": "acme/docker-gateway",
+      "dir": "repos/05-docker-gateway",
+      "source_sha": "a100000000000000000000000000000000000005",
+      "is_private": true
+    },
+    {
+      "name": "acme/billing-service",
+      "dir": "repos/06-billing-service",
+      "source_sha": "a100000000000000000000000000000000000006",
+      "is_private": true
+    },
+    {
+      "name": "acme/payments-core",
+      "dir": "repos/07-payments-core",
+      "source_sha": "a100000000000000000000000000000000000007",
+      "is_private": true,
+      "runs": [
+        {
+          "id": 7001,
+          "repo_id": 7,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "feat/pay",
+          "head_sha": "sha-old-1",
+          "pr_number": 73,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-31T18:00:00Z",
+          "started_at": "2026-12-31T18:00:00Z",
+          "completed_at": "2026-12-31T18:10:00Z"
+        },
+        {
+          "id": 7002,
+          "repo_id": 7,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "feat/pay",
+          "head_sha": "sha-new-2",
+          "pr_number": 73,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-31T18:02:00Z",
+          "started_at": "2026-12-31T18:02:00Z",
+          "completed_at": "2026-12-31T18:12:00Z"
+        },
+        {
+          "id": 7003,
+          "repo_id": 7,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "fork-pr",
+          "head_sha": "sha-fork",
+          "pr_number": 74,
+          "is_fork_pr": true,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-31T18:30:00Z",
+          "started_at": "2026-12-31T18:30:00Z",
+          "completed_at": "2026-12-31T18:35:00Z"
+        },
+        {
+          "id": 7004,
+          "repo_id": 7,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "feat/pay",
+          "head_sha": "sha-new-2",
+          "pr_number": 73,
+          "run_attempt": 2,
+          "conclusion": "success",
+          "created_at": "2026-12-31T18:40:00Z",
+          "started_at": "2026-12-31T18:40:00Z",
+          "completed_at": "2026-12-31T18:50:00Z"
+        }
+      ],
+      "jobs": [
+        {
+          "id": 7101,
+          "run_id": 7001,
+          "repo_id": 7,
+          "name": "test",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T18:00:00Z",
+          "completed_at": "2026-12-31T18:10:00Z",
+          "run_attempt": 1
+        },
+        {
+          "id": 7102,
+          "run_id": 7002,
+          "repo_id": 7,
+          "name": "test",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T18:02:00Z",
+          "completed_at": "2026-12-31T18:12:00Z",
+          "run_attempt": 1
+        }
+      ]
+    },
+    {
+      "name": "acme/docs-monorepo",
+      "dir": "repos/08-docs-monorepo",
+      "source_sha": "a100000000000000000000000000000000000008",
+      "is_private": true,
+      "runs": [
+        {
+          "id": 8001,
+          "repo_id": 8,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-1",
+          "head_sha": "sha8-1",
+          "pr_number": 1,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "changed_files": [
+            "README.md",
+            "docs/guide.md"
+          ],
+          "created_at": "2026-12-31T00:00:00Z",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:08:00Z"
+        },
+        {
+          "id": 8002,
+          "repo_id": 8,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-2",
+          "head_sha": "sha8-2",
+          "pr_number": 2,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "changed_files": [
+            "README.md",
+            "docs/guide.md"
+          ],
+          "created_at": "2026-12-30T00:00:00Z",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:08:00Z"
+        },
+        {
+          "id": 8003,
+          "repo_id": 8,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-3",
+          "head_sha": "sha8-3",
+          "pr_number": 3,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "changed_files": [
+            "src/app.go"
+          ],
+          "created_at": "2026-12-29T00:00:00Z",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:08:00Z"
+        },
+        {
+          "id": 8004,
+          "repo_id": 8,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-4",
+          "head_sha": "sha8-4",
+          "pr_number": 4,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "changed_files": [
+            "src/app.go"
+          ],
+          "created_at": "2026-12-28T00:00:00Z",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:08:00Z"
+        },
+        {
+          "id": 8005,
+          "repo_id": 8,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-5",
+          "head_sha": "sha8-5",
+          "pr_number": 5,
+          "run_attempt": 1,
+          "conclusion": "success",
+          "changed_files": [
+            "src/app.go"
+          ],
+          "created_at": "2026-12-27T00:00:00Z",
+          "started_at": "2026-12-27T00:00:00Z",
+          "completed_at": "2026-12-27T00:08:00Z"
+        }
+      ],
+      "jobs": [
+        {
+          "id": 8101,
+          "run_id": 8001,
+          "repo_id": 8,
+          "name": "build",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:08:00Z"
+        },
+        {
+          "id": 8102,
+          "run_id": 8002,
+          "repo_id": 8,
+          "name": "build",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:08:00Z"
+        },
+        {
+          "id": 8103,
+          "run_id": 8003,
+          "repo_id": 8,
+          "name": "build",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:08:00Z"
+        },
+        {
+          "id": 8104,
+          "run_id": 8004,
+          "repo_id": 8,
+          "name": "build",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:08:00Z"
+        },
+        {
+          "id": 8105,
+          "run_id": 8005,
+          "repo_id": 8,
+          "name": "build",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-27T00:00:00Z",
+          "completed_at": "2026-12-27T00:08:00Z"
+        }
+      ]
+    },
+    {
+      "name": "acme/volatile-cache-app",
+      "dir": "repos/09-volatile-cache-app",
+      "source_sha": "a100000000000000000000000000000000000009",
+      "is_private": true
+    },
+    {
+      "name": "acme/matrix-cache-sdk",
+      "dir": "repos/10-matrix-cache-sdk",
+      "source_sha": "a100000000000000000000000000000000000010",
+      "is_private": true
+    },
+    {
+      "name": "acme/deadlock-tests",
+      "dir": "repos/11-deadlock-tests",
+      "source_sha": "a100000000000000000000000000000000000011",
+      "is_private": true,
+      "runs": [
+        {
+          "id": 11001,
+          "repo_id": 11,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-1",
+          "head_sha": "sha11-1",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-31T00:00:00Z",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:05:00Z"
+        },
+        {
+          "id": 11002,
+          "repo_id": 11,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-2",
+          "head_sha": "sha11-2",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-30T00:00:00Z",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:06:00Z"
+        },
+        {
+          "id": 11003,
+          "repo_id": 11,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-3",
+          "head_sha": "sha11-3",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-29T00:00:00Z",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:05:00Z"
+        },
+        {
+          "id": 11004,
+          "repo_id": 11,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-4",
+          "head_sha": "sha11-4",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-28T00:00:00Z",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:07:00Z"
+        },
+        {
+          "id": 11005,
+          "repo_id": 11,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-5",
+          "head_sha": "sha11-5",
+          "run_attempt": 1,
+          "conclusion": "failure",
+          "created_at": "2026-12-27T00:00:00Z",
+          "started_at": "2026-12-27T00:00:00Z",
+          "completed_at": "2026-12-27T03:00:00Z"
+        }
+      ],
+      "jobs": [
+        {
+          "id": 11101,
+          "run_id": 11001,
+          "repo_id": 11,
+          "name": "integration",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:05:00Z"
+        },
+        {
+          "id": 11102,
+          "run_id": 11002,
+          "repo_id": 11,
+          "name": "integration",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:06:00Z"
+        },
+        {
+          "id": 11103,
+          "run_id": 11003,
+          "repo_id": 11,
+          "name": "integration",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:05:00Z"
+        },
+        {
+          "id": 11104,
+          "run_id": 11004,
+          "repo_id": 11,
+          "name": "integration",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:07:00Z"
+        },
+        {
+          "id": 11105,
+          "run_id": 11005,
+          "repo_id": 11,
+          "name": "integration",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "failure",
+          "started_at": "2026-12-27T00:00:00Z",
+          "completed_at": "2026-12-27T03:00:00Z"
+        }
+      ]
+    },
+    {
+      "name": "acme/pr-coverage-bloat",
+      "dir": "repos/12-pr-coverage-bloat",
+      "source_sha": "a100000000000000000000000000000000000012",
+      "is_private": true
+    },
+    {
+      "name": "acme/micro-lint-suite",
+      "dir": "repos/13-micro-lint-suite",
+      "source_sha": "a100000000000000000000000000000000000013",
+      "is_private": true,
+      "runs": [
+        {
+          "id": 13001,
+          "repo_id": 13,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-1",
+          "head_sha": "sha13-1",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-31T00:00:00Z",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:00:30Z"
+        },
+        {
+          "id": 13002,
+          "repo_id": 13,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-2",
+          "head_sha": "sha13-2",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-30T00:00:00Z",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:00:30Z"
+        },
+        {
+          "id": 13003,
+          "repo_id": 13,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-3",
+          "head_sha": "sha13-3",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-29T00:00:00Z",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:00:30Z"
+        },
+        {
+          "id": 13004,
+          "repo_id": 13,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-4",
+          "head_sha": "sha13-4",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-28T00:00:00Z",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:00:30Z"
+        }
+      ],
+      "jobs": [
+        {
+          "id": 130011,
+          "run_id": 13001,
+          "repo_id": 13,
+          "name": "fmt",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:00:18Z"
+        },
+        {
+          "id": 130012,
+          "run_id": 13001,
+          "repo_id": 13,
+          "name": "vet",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:00:18Z"
+        },
+        {
+          "id": 130013,
+          "run_id": 13001,
+          "repo_id": 13,
+          "name": "spell",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:00:18Z"
+        },
+        {
+          "id": 130021,
+          "run_id": 13002,
+          "repo_id": 13,
+          "name": "fmt",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:00:18Z"
+        },
+        {
+          "id": 130022,
+          "run_id": 13002,
+          "repo_id": 13,
+          "name": "vet",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:00:18Z"
+        },
+        {
+          "id": 130023,
+          "run_id": 13002,
+          "repo_id": 13,
+          "name": "spell",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:00:18Z"
+        },
+        {
+          "id": 130031,
+          "run_id": 13003,
+          "repo_id": 13,
+          "name": "fmt",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:00:18Z"
+        },
+        {
+          "id": 130032,
+          "run_id": 13003,
+          "repo_id": 13,
+          "name": "vet",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:00:18Z"
+        },
+        {
+          "id": 130033,
+          "run_id": 13003,
+          "repo_id": 13,
+          "name": "spell",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:00:18Z"
+        },
+        {
+          "id": 130041,
+          "run_id": 13004,
+          "repo_id": 13,
+          "name": "fmt",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:00:18Z"
+        },
+        {
+          "id": 130042,
+          "run_id": 13004,
+          "repo_id": 13,
+          "name": "vet",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:00:18Z"
+        },
+        {
+          "id": 130043,
+          "run_id": 13004,
+          "repo_id": 13,
+          "name": "spell",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:00:18Z"
+        }
+      ]
+    },
+    {
+      "name": "acme/macos-node-waste",
+      "dir": "repos/14-macos-node-waste",
+      "source_sha": "a100000000000000000000000000000000000014",
+      "is_private": true
+    },
+    {
+      "name": "acme/windows-go-waste",
+      "dir": "repos/15-windows-go-waste",
+      "source_sha": "a100000000000000000000000000000000000015",
+      "is_private": true
+    },
+    {
+      "name": "acme/x64-jvm-runner",
+      "dir": "repos/16-x64-jvm-runner",
+      "source_sha": "a100000000000000000000000000000000000016",
+      "is_private": true
+    },
+    {
+      "name": "acme/oversized-lint",
+      "dir": "repos/17-oversized-lint",
+      "source_sha": "a100000000000000000000000000000000000017",
+      "is_private": true
+    },
+    {
+      "name": "acme/full-clone-tests",
+      "dir": "repos/18-full-clone-tests",
+      "source_sha": "a100000000000000000000000000000000000018",
+      "is_private": true,
+      "runs": [
+        {
+          "id": 18001,
+          "repo_id": 18,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-1",
+          "head_sha": "sha18-1",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-31T00:00:00Z",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:02:15Z"
+        },
+        {
+          "id": 18002,
+          "repo_id": 18,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-2",
+          "head_sha": "sha18-2",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-30T00:00:00Z",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:02:15Z"
+        },
+        {
+          "id": 18003,
+          "repo_id": 18,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-3",
+          "head_sha": "sha18-3",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-29T00:00:00Z",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:02:15Z"
+        },
+        {
+          "id": 18004,
+          "repo_id": 18,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-4",
+          "head_sha": "sha18-4",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-28T00:00:00Z",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:02:15Z"
+        }
+      ],
+      "jobs": [
+        {
+          "id": 180011,
+          "run_id": 18001,
+          "repo_id": 18,
+          "name": "test",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:02:15Z"
+        },
+        {
+          "id": 180021,
+          "run_id": 18002,
+          "repo_id": 18,
+          "name": "test",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-30T00:00:00Z",
+          "completed_at": "2026-12-30T00:02:15Z"
+        },
+        {
+          "id": 180031,
+          "run_id": 18003,
+          "repo_id": 18,
+          "name": "test",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-29T00:00:00Z",
+          "completed_at": "2026-12-29T00:02:15Z"
+        },
+        {
+          "id": 180041,
+          "run_id": 18004,
+          "repo_id": 18,
+          "name": "test",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-28T00:00:00Z",
+          "completed_at": "2026-12-28T00:02:15Z"
+        }
+      ]
+    },
+    {
+      "name": "acme/serial-lint-test",
+      "dir": "repos/19-serial-lint-test",
+      "source_sha": "a100000000000000000000000000000000000019",
+      "is_private": true
+    },
+    {
+      "name": "acme/pnpm-frontend",
+      "dir": "repos/20-pnpm-frontend",
+      "source_sha": "a100000000000000000000000000000000000020",
+      "is_private": true
+    },
+    {
+      "name": "acme/terraform-infra",
+      "dir": "repos/21-terraform-infra",
+      "source_sha": "b100000000000000000000000000000000000021",
+      "is_private": true
+    },
+    {
+      "name": "acme/ios-mobile-app",
+      "dir": "repos/22-ios-mobile-app",
+      "source_sha": "b100000000000000000000000000000000000022",
+      "is_private": true
+    },
+    {
+      "name": "acme/release-publisher",
+      "dir": "repos/23-release-publisher",
+      "source_sha": "b100000000000000000000000000000000000023",
+      "is_private": true
+    },
+    {
+      "name": "acme/hardened-go-ci",
+      "dir": "repos/24-hardened-go-ci",
+      "source_sha": "b100000000000000000000000000000000000024",
+      "is_private": true
+    },
+    {
+      "name": "acme/changesets-monorepo",
+      "dir": "repos/25-changesets-monorepo",
+      "source_sha": "b100000000000000000000000000000000000025",
+      "is_private": true,
+      "runs": [
+        {
+          "id": 25001,
+          "repo_id": 25,
+          "workflow_path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "head_branch": "pr-1",
+          "head_sha": "sha25-1",
+          "run_attempt": 1,
+          "conclusion": "success",
+          "created_at": "2026-12-31T00:00:00Z",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:02:00Z"
+        }
+      ],
+      "jobs": [
+        {
+          "id": 25101,
+          "run_id": 25001,
+          "repo_id": 25,
+          "name": "version_check",
+          "runner_labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "started_at": "2026-12-31T00:00:00Z",
+          "completed_at": "2026-12-31T00:02:00Z"
+        }
+      ]
+    },
+    {
+      "name": "acme/playwright-e2e-x64",
+      "dir": "repos/26-playwright-e2e-x64",
+      "source_sha": "b100000000000000000000000000000000000026",
+      "is_private": true
+    },
+    {
+      "name": "acme/pnpm-no-setup-guard",
+      "dir": "repos/27-pnpm-no-setup-guard",
+      "source_sha": "b100000000000000000000000000000000000027",
+      "is_private": true
+    }
+  ],
+  "known_cases": [
+    {
+      "id": "KC-01",
+      "repository": "acme/go-api",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "MISSING_DEP_CACHE",
+      "description": "setup-java@v4 omits cache: maven with pom.xml and mvn test"
+    },
+    {
+      "id": "KC-02",
+      "repository": "acme/node-web",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "MISSING_DEP_CACHE",
+      "description": "setup-node omits cache: npm with npm ci"
+    },
+    {
+      "id": "KC-03",
+      "repository": "acme/python-ml",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "MISSING_DEP_CACHE",
+      "description": "setup-python omits cache: pip"
+    },
+    {
+      "id": "KC-04",
+      "repository": "acme/rust-engine",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "MISSING_DEP_CACHE",
+      "description": "setup-node omits cache: yarn with yarn.lock"
+    },
+    {
+      "id": "KC-05",
+      "repository": "acme/docker-gateway",
+      "workflow_path": ".github/workflows/docker.yml",
+      "job_id": "build",
+      "expected_rule": "MISSING_DOCKER_GHA_CACHE",
+      "description": "docker/build-push-action omits cache-from/cache-to"
+    },
+    {
+      "id": "KC-06",
+      "repository": "acme/billing-service",
+      "workflow_path": ".github/workflows/ci.yml",
+      "expected_rule": "DUPLICATE_PUSH_PR_TRIGGER",
+      "description": "Unfiltered push + pull_request triggers run twice per PR commit"
+    },
+    {
+      "id": "KC-07",
+      "repository": "acme/payments-core",
+      "workflow_path": ".github/workflows/ci.yml",
+      "expected_rule": "CONCURRENCY_CANCEL",
+      "description": "Overlapping PR runs lack concurrency cancellation"
+    },
+    {
+      "id": "KC-08",
+      "repository": "acme/docs-monorepo",
+      "workflow_path": ".github/workflows/ci.yml",
+      "expected_rule": "MISSING_PATH_FILTERS",
+      "description": "40% of sampled PR runs are docs-only without paths-ignore"
+    },
+    {
+      "id": "KC-09",
+      "repository": "acme/volatile-cache-app",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "build",
+      "expected_rule": "BROKEN_OR_THRASHING_CACHE",
+      "description": "Primary cache key uses volatile github.sha"
+    },
+    {
+      "id": "KC-10",
+      "repository": "acme/matrix-cache-sdk",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "BROKEN_OR_THRASHING_CACHE",
+      "description": "Matrix job omits matrix dimensions in cache key"
+    },
+    {
+      "id": "KC-11",
+      "repository": "acme/deadlock-tests",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "integration",
+      "expected_rule": "MISSING_JOB_TIMEOUT",
+      "description": "Job lacks timeout-minutes and experienced 180m hung outlier"
+    },
+    {
+      "id": "KC-12",
+      "repository": "acme/pr-coverage-bloat",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "ARTIFACT_RETENTION_BLOAT",
+      "description": "actions/upload-artifact omits retention-days (90-day default)"
+    },
+    {
+      "id": "KC-13",
+      "repository": "acme/micro-lint-suite",
+      "workflow_path": ".github/workflows/ci.yml",
+      "expected_rule": "MICRO_JOB_ROUNDING_TAX",
+      "description": "3 independent sub-20s jobs each pay whole-minute rounding"
+    },
+    {
+      "id": "KC-14",
+      "repository": "acme/macos-node-waste",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "unit",
+      "expected_rule": "MACOS_WINDOWS_OVERKILL",
+      "description": "OS-agnostic Node unit tests running on 10x macos-latest"
+    },
+    {
+      "id": "KC-15",
+      "repository": "acme/windows-go-waste",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "unit",
+      "expected_rule": "MACOS_WINDOWS_OVERKILL",
+      "description": "OS-agnostic Go tests running on 2x windows-latest"
+    },
+    {
+      "id": "KC-16",
+      "repository": "acme/x64-jvm-runner",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "ARM64_RUNNER_ARBITRAGE",
+      "description": "8-core x64 Linux managed Go job eligible for cheaper ARM64 runner"
+    },
+    {
+      "id": "KC-17",
+      "repository": "acme/oversized-lint",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "lint",
+      "expected_rule": "OVERSIZED_RUNNER_RIGHTSIZE",
+      "description": "Single-threaded ESLint running on 16-core runner"
+    },
+    {
+      "id": "KC-18",
+      "repository": "acme/full-clone-tests",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "SHALLOW_CHECKOUT_OPTIMIZATION",
+      "description": "Unnecessary fetch-depth: 0 with zero git-history consumers"
+    },
+    {
+      "id": "KC-19",
+      "repository": "acme/serial-lint-test",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "test",
+      "expected_rule": "CRITICAL_PATH_PARALLEL_SHARD",
+      "description": "test waits on needs: [lint] even though lint emits zero outputs or artifacts"
+    },
+    {
+      "id": "KC-20",
+      "repository": "acme/pnpm-frontend",
+      "workflow_path": ".github/workflows/ci.yml",
+      "job_id": "build",
+      "expected_rule": "MISSING_DEP_CACHE",
+      "description": "setup-node omits cache: pnpm with pnpm-lock.yaml"
+    }
+  ],
+  "negative_controls": [
+    {
+      "id": "NC-01",
+      "repository": "acme/terraform-infra",
+      "workflow_path": ".github/workflows/deploy.yml",
+      "reason_no_patch": "Stateful Terraform production deploy must never receive concurrency-cancel or arbitrary static timeout"
+    },
+    {
+      "id": "NC-02",
+      "repository": "acme/ios-mobile-app",
+      "workflow_path": ".github/workflows/ios.yml",
+      "reason_no_patch": "Genuine Xcode iOS build requires macos-latest"
+    },
+    {
+      "id": "NC-03",
+      "repository": "acme/release-publisher",
+      "workflow_path": ".github/workflows/release.yml",
+      "reason_no_patch": "Release workflow requires full git history, default artifact retention, and no static timeout"
+    },
+    {
+      "id": "NC-04",
+      "repository": "acme/hardened-go-ci",
+      "workflow_path": ".github/workflows/ci.yml",
+      "reason_no_patch": "Workflow already has concurrency, timeout, Go cache, branch filter, and 7-day artifact retention"
+    },
+    {
+      "id": "NC-05",
+      "repository": "acme/changesets-monorepo",
+      "workflow_path": ".github/workflows/ci.yml",
+      "reason_no_patch": "git merge-base + changesets require fetch-depth: 0"
+    },
+    {
+      "id": "NC-06",
+      "repository": "acme/playwright-e2e-x64",
+      "workflow_path": ".github/workflows/e2e.yml",
+      "reason_no_patch": "Playwright E2E tests rely on x64 Chromium binaries and multi-core parallelism"
+    },
+    {
+      "id": "NC-07",
+      "repository": "acme/pnpm-no-setup-guard",
+      "workflow_path": ".github/workflows/ci.yml",
+      "reason_no_patch": "Edge Case #8: setup-node must not add cache: pnpm without prior pnpm/action-setup or corepack"
+    }
+  ],
+  "reference_time": "2027-01-01T00:00:00Z"
+}

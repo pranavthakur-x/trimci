@@ -1,7 +1,7 @@
 export PATH := $(PATH):$(HOME)/go/bin
 export WEB_PORT
 
-.PHONY: build test vet dev setup-github setup-github-app run-server run-web web-install web-build clean
+.PHONY: build test vet verify-corpus dev setup-github setup-github-app run-server run-web web-install web-build clean
 
 build:
 	@mkdir -p bin
@@ -14,6 +14,9 @@ test:
 
 vet:
 	go vet ./...
+
+verify-corpus: build
+	./bin/trimci field-trial verify-corpus testdata/fieldtrial
 
 setup-github:
 	node scripts/setup-github.mjs

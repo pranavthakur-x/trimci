@@ -204,8 +204,8 @@ func (s *Server) saveUserToken(sid, login, token string) {
 		return
 	}
 	now := time.Now().UTC()
+	expiresAt := now.Add(sessionTTL)
 	s.tokenMu.Lock()
-	defer s.tokenMu.Unlock()
 	for k, v := range s.userTokens {
 		if now.After(v.ExpiresAt) {
 			delete(s.userTokens, k)
@@ -214,8 +214,14 @@ func (s *Server) saveUserToken(sid, login, token string) {
 	s.userTokens[sid] = storedUserToken{
 		Token:     token,
 		Login:     login,
-		ExpiresAt: now.Add(sessionTTL),
+		ExpiresAt: expiresAt,
 	}
+	active := int64(len(s.userTokens))
+	s.tokenMu.Unlock()
+	if s.metrics != nil {
+		s.metrics.SetActiveSessions(active)
+	}
+	s.persistUserToken(sid, login, token, expiresAt)
 }
 
 func (s *Server) deleteUserToken(sid string) {
@@ -224,7 +230,12 @@ func (s *Server) deleteUserToken(sid string) {
 	}
 	s.tokenMu.Lock()
 	delete(s.userTokens, sid)
+	active := int64(len(s.userTokens))
 	s.tokenMu.Unlock()
+	if s.metrics != nil {
+		s.metrics.SetActiveSessions(active)
+	}
+	s.deletePersistedUserToken(sid)
 }
 
 func (s *Server) userTokenForSession(user sessionUser) string {
@@ -235,10 +246,13 @@ func (s *Server) userTokenForSession(user sessionUser) string {
 	s.tokenMu.RLock()
 	entry, ok := s.userTokens[user.SID]
 	s.tokenMu.RUnlock()
-	if !ok || now.After(entry.ExpiresAt) || !strings.EqualFold(entry.Login, user.Login) {
-		return ""
+	if ok {
+		if now.After(entry.ExpiresAt) || !strings.EqualFold(entry.Login, user.Login) {
+			return ""
+		}
+		return entry.Token
 	}
-	return entry.Token
+	return s.loadPersistedUserToken(user)
 }
 
 func (s *Server) currentUser(r *http.Request) (sessionUser, bool) {

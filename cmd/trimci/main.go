@@ -45,6 +45,7 @@ func main() {
 		newGuardrailCmd(),
 		newVerifyCmd(),
 		newProbeSnippetCmd(),
+		newFieldTrialCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {

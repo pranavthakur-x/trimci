@@ -1,0 +1,96 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-trimci}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.staging}"
+      POSTGRES_DB: "${POSTGRES_DB:-trimci_staging}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-trimci} -d ${POSTGRES_DB:-trimci_staging}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - trimci_staging_pgdata:/var/lib/postgresql/data
+      - trimci_staging_backups:/var/backups/trimci
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  trimci-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      TRIMCI_ENV: "${TRIMCI_ENV:-staging}"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-trimci}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-trimci_staging}?sslmode=disable"
+      SESSION_SECRET: "${SESSION_SECRET:?SESSION_SECRET must be set in .env.staging}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?PUBLIC_BASE_URL must be set in .env.staging}"
+      GITHUB_APP_ID: "${GITHUB_APP_ID:-0}"
+      GITHUB_APP_SLUG: "${GITHUB_APP_SLUG:-}"
+      GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
+      GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
+      GITHUB_WEBHOOK_SECRET: "${GITHUB_WEBHOOK_SECRET:-}"
+      GITHUB_APP_PRIVATE_KEY_PEM: "${GITHUB_APP_PRIVATE_KEY_PEM:-}"
+      STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+      STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
+      STRIPE_PRICE_CREDITS: "${STRIPE_PRICE_CREDITS:-}"
+      TRIMCI_INITIAL_CREDITS: "${TRIMCI_INITIAL_CREDITS:-25}"
+      TRIMCI_CREDIT_PACK_SIZE: "${TRIMCI_CREDIT_PACK_SIZE:-100}"
+      TRIMCI_METRICS_TOKEN: "${TRIMCI_METRICS_TOKEN:-}"
+      TRIMCI_ALERT_WEBHOOK_URL: "${TRIMCI_ALERT_WEBHOOK_URL:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-}"
+      OPENAI_MODEL: "${OPENAI_MODEL:-}"
+      OPENAI_REASONING_EFFORT: "${OPENAI_REASONING_EFFORT:-low}"
+      TRIMCI_SMTP_HOST: "${TRIMCI_SMTP_HOST:-}"
+      TRIMCI_SMTP_PORT: "${TRIMCI_SMTP_PORT:-587}"
+      TRIMCI_SMTP_FROM: "${TRIMCI_SMTP_FROM:-}"
+      TRIMCI_SMTP_USER: "${TRIMCI_SMTP_USER:-}"
+      TRIMCI_SMTP_PASSWORD: "${TRIMCI_SMTP_PASSWORD:-}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["/usr/local/bin/trimci-server", "--healthcheck"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  trimci-web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        TRIMCI_API_URL: "http://trimci-server:8080"
+    restart: unless-stopped
+    depends_on:
+      trimci-server:
+        condition: service_healthy
+    environment:
+      PORT: "3000"
+      TRIMCI_API_URL: "http://trimci-server:8080"
+    ports:
+      - "127.0.0.1:3000:3000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  trimci_staging_pgdata:
+  trimci_staging_backups:

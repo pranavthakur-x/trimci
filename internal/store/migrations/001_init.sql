@@ -240,3 +240,14 @@ VALUES (1, '{"Workspaces":{},"Repos":{}}'::jsonb)
 ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS trimci_investigations (workspace text NOT NULL, repo_id bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY(workspace,repo_id));
+
+-- Encrypted persistent OAuth sessions (survives restarts and multi-replica deploys).
+CREATE TABLE IF NOT EXISTS trimci_sessions (
+    sid              TEXT PRIMARY KEY,
+    login            TEXT NOT NULL,
+    token_ciphertext BYTEA NOT NULL,
+    expires_at       TIMESTAMPTZ NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_trimci_sessions_expires_at ON trimci_sessions (expires_at);

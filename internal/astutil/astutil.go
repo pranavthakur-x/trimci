@@ -79,7 +79,13 @@ func ParseWorkflow(ctx context.Context, path string, raw []byte) (pw *ParsedWork
 		return nil, apperr.New(apperr.CodeValidationFailed, "astutil.ParseWorkflow", msg)
 	}
 
-	linter, lInitErr := actionlint.NewLinter(io.Discard, &actionlint.LinterOptions{})
+	linter, lInitErr := actionlint.NewLinter(io.Discard, &actionlint.LinterOptions{
+		// Recognize GitHub's official larger x64/ARM64 hosted runner labels priced by TrimCI.
+		IgnorePatterns: []string{
+			`label "ubuntu-24\.04-arm-(4|8|16|32|64)-cores" is unknown`,
+			`label "ubuntu-latest-(32|64)-cores" is unknown`,
+		},
+	})
 	var lintErrs []*actionlint.Error
 	if lInitErr == nil {
 		lintErrs, _ = linter.Lint(path, raw, nil)

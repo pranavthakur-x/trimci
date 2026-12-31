@@ -371,20 +371,23 @@ func (s *Server) teamProcessing(w http.ResponseWriter, r *http.Request) (teams.A
 	}
 	return a, true
 }
-func (s *Server) chargeTeam(w http.ResponseWriter, r *http.Request, a teams.Access, amount int64) bool {
+func (s *Server) chargeTeam(w http.ResponseWriter, r *http.Request, a teams.Access, amount int64) (func(), bool) {
 	key, err := secureTeamKey()
 	if err == nil {
 		err = s.teams.Debit(r.Context(), a.ID, amount, key)
 	}
 	if errors.Is(err, teams.ErrInsufficientCredits) {
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"message": "Insufficient credits"})
-		return false
+		return nil, false
 	}
 	if err != nil {
 		teamError(w, err)
-		return false
+		return nil, false
 	}
-	return true
+	refund := func() {
+		_ = s.teams.Grant(context.WithoutCancel(r.Context()), a.ID, amount, "refund:"+key)
+	}
+	return refund, true
 }
 func secureTeamKey() (string, error) {
 	b := make([]byte, 32)

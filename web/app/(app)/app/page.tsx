@@ -11,10 +11,12 @@ import {
   FileSearch,
   FolderGit2,
   GitPullRequest,
+  Globe,
   Loader2,
   SlidersHorizontal,
   TrendingDown,
 } from "lucide-react";
+import { api } from "@/lib/api";
 import { GitHubMark } from "@/components/Brand";
 import { RepoSelector } from "@/components/RepoSelector";
 import { SharedDependencies } from "@/components/SharedDependencies";
@@ -49,7 +51,38 @@ function Overview() {
   const [group, setGroup] = useState("open");
   const [connecting, setConnecting] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [publicRepoInput, setPublicRepoInput] = useState("");
+  const [addingPublic, setAddingPublic] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
+
+  async function onAddPublicRepo(slugOverride?: string) {
+    const target = (slugOverride ?? publicRepoInput).trim();
+    if (!target || addingPublic) return;
+    setAddingPublic(true);
+    try {
+      const res = await api<{ repository: string; status: string }>(
+        "/api/v1/github/repositories/public",
+        {
+          method: "POST",
+          body: JSON.stringify({ repo: target }),
+        },
+      );
+      setPublicRepoInput("");
+      await refresh();
+      showToast(
+        res.status === "completed"
+          ? `Analyzed ${res.repository} (read-only)`
+          : `Scanning ${res.repository} in background…`,
+      );
+      router.push(repoHref(res.repository));
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not add public repository",
+      );
+    } finally {
+      setAddingPublic(false);
+    }
+  }
 
   const isGitHubConnected = Boolean(
     session.github_configured && session.signed_in,
@@ -200,6 +233,96 @@ function Overview() {
       </header>
 
       <div className="page-body">
+        {canManage && !loading && !error && (
+          <section
+            className="card"
+            style={{
+              padding: "14px 16px",
+              marginBottom: 16,
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <Globe size={16} className="muted" />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                  Test any public GitHub repository (read-only)
+                </div>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Inspect real workflow runs, step timings, and verified diffs
+                  without installing the GitHub App.
+                </div>
+              </div>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void onAddPublicRepo();
+              }}
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 8,
+                flex: "1 1 340px",
+                justifyContent: "flex-end",
+              }}
+            >
+              <input
+                type="text"
+                className="input"
+                placeholder="owner/repo or https://github.com/owner/repo"
+                value={publicRepoInput}
+                onChange={(e) => setPublicRepoInput(e.target.value)}
+                disabled={addingPublic}
+                style={{ minWidth: 240, flex: "1 1 240px", maxWidth: 360 }}
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={addingPublic || !publicRepoInput.trim()}
+              >
+                {addingPublic ? (
+                  <>
+                    <Loader2 size={14} className="spin" /> Analyzing…
+                  </>
+                ) : (
+                  <>
+                    Analyze public repo <ArrowUpRight size={14} />
+                  </>
+                )}
+              </button>
+            </form>
+            <div
+              style={{
+                width: "100%",
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+              }}
+            >
+              <span className="muted">Try:</span>
+              {["cli/cli", "pallets/flask", "fastapi/fastapi"].map((sample) => (
+                <button
+                  key={sample}
+                  type="button"
+                  className="btn"
+                  style={{ padding: "3px 9px", fontSize: 12 }}
+                  disabled={addingPublic}
+                  onClick={() => void onAddPublicRepo(sample)}
+                >
+                  {sample}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
         {loading ? (
           <p className="muted" role="status">
             Loading your workspace…

@@ -80,11 +80,15 @@ func (s *Server) handleAPIAnalyzeYAML(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	if !s.chargeTeam(w, r, active, 1) {
+	refund, ok := s.chargeTeam(w, r, active, 1)
+	if !ok {
 		return
 	}
 	report, err := s.reviewYAML(r.Context(), req)
 	if err != nil {
+		if refund != nil {
+			refund()
+		}
 		writeAppError(w, err)
 		return
 	}
