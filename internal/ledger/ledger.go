@@ -88,6 +88,7 @@ func ComputePostMergeRealizedSavings(
 func aggregateValidRunCosts(jobs []domain.WorkflowJob) []float64 {
 	byRun := make(map[int64]float64)
 	validRuns := make(map[int64]bool)
+	incompleteRuns := make(map[int64]bool)
 	for _, j := range jobs {
 		if j.RunID == 0 || j.IsForkPR {
 			continue
@@ -99,6 +100,10 @@ func aggregateValidRunCosts(jobs []domain.WorkflowJob) []float64 {
 		if j.DurationSeconds < 5 && !strings.EqualFold(j.Conclusion, "success") {
 			continue
 		}
+		if !j.RateKnown && !(j.RatePerMinUSD == 0 && j.EstimatedCostUSD > 0) {
+			incompleteRuns[j.RunID] = true
+			continue
+		}
 		if math.IsNaN(j.EstimatedCostUSD) || math.IsInf(j.EstimatedCostUSD, 0) || j.EstimatedCostUSD < 0 {
 			continue
 		}
@@ -108,7 +113,9 @@ func aggregateValidRunCosts(jobs []domain.WorkflowJob) []float64 {
 
 	costs := make([]float64, 0, len(validRuns))
 	for runID := range validRuns {
-		costs = append(costs, byRun[runID])
+		if !incompleteRuns[runID] {
+			costs = append(costs, byRun[runID])
+		}
 	}
 	return costs
 }

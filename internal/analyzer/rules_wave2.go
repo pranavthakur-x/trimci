@@ -265,7 +265,7 @@ func (r *macOSWindowsOverkillRule) Detect(ctx context.Context, in *AnalysisInput
 		}
 
 		linuxSpec := pricing.ResolveRunnerSpec(ctx, []string{"ubuntu-latest"}, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-		if curSpec.RatePerMinUSD <= linuxSpec.RatePerMinUSD {
+		if !curSpec.RateKnown || !linuxSpec.RateKnown || curSpec.RatePerMinUSD <= linuxSpec.RatePerMinUSD {
 			continue
 		}
 
@@ -287,7 +287,7 @@ func (r *macOSWindowsOverkillRule) Detect(ctx context.Context, in *AnalysisInput
 			Confidence:           domain.ConfidenceHigh,
 			EstMonthlySavingsUSD: monthlyUSD,
 			EstMonthlyMinsSaved:  0,
-			Title:                fmt.Sprintf("Move OS-agnostic job `%s` from `%s` ($%.3f/m) to `ubuntu-latest` ($0.006/m)", jobID, labels[0], curSpec.RatePerMinUSD),
+			Title:                fmt.Sprintf("Move OS-agnostic job `%s` from `%s` ($%.3f/m) to `ubuntu-latest` ($%.3f/m)", jobID, labels[0], curSpec.RatePerMinUSD, linuxSpec.RatePerMinUSD),
 			Rationale:            fmt.Sprintf("No platform-specific tools were recognized in job `%s` on `%s`. Check native dependencies and required OS coverage before switching.", jobID, labels[0]),
 			Evidence: domain.Evidence{
 				ObservationDays:  in.ObservationDays,
@@ -384,7 +384,7 @@ func (r *arm64RunnerArbitrageRule) Detect(ctx context.Context, in *AnalysisInput
 
 		armLabel := fmt.Sprintf("ubuntu-24.04-arm-%d-cores", curSpec.VCPU)
 		armSpec := pricing.ResolveRunnerSpec(ctx, []string{armLabel}, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-		if armSpec.RatePerMinUSD >= curSpec.RatePerMinUSD {
+		if !curSpec.RateKnown || !armSpec.RateKnown || armSpec.RatePerMinUSD >= curSpec.RatePerMinUSD {
 			continue
 		}
 
@@ -506,7 +506,7 @@ func (r *oversizedRunnerRightsizeRule) Detect(ctx context.Context, in *AnalysisI
 			newLabel = fmt.Sprintf("ubuntu-24.04-arm-%d-cores", smallerCores)
 		}
 		newSpec := pricing.ResolveRunnerSpec(ctx, []string{newLabel}, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-		if newSpec.RatePerMinUSD >= curSpec.RatePerMinUSD {
+		if !curSpec.RateKnown || !newSpec.RateKnown || newSpec.RatePerMinUSD >= curSpec.RatePerMinUSD {
 			continue
 		}
 

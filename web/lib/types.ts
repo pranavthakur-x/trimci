@@ -16,6 +16,7 @@ export type UsageDay = {
   job_count: number;
   minutes: number;
   cost: number;
+  unknown_rate_jobs?: number;
 };
 
 export type SourceLocation = {
@@ -262,6 +263,7 @@ export type StepProfile = {
 
 export type ConcurrencyReplay = {
   eligible_runs: number;
+  history_checked?: boolean;
   overlaps: number;
   seconds: number;
   rounded_minutes?: number;

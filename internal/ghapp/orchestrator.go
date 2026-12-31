@@ -2,6 +2,7 @@ package ghapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -91,7 +92,13 @@ func (o *Orchestrator) SyncAndAuditRepository(
 	}
 	runs, jobs, cacheEvents, cacheSnap, openPRRefs, tErr := o.gh.FetchRecentTelemetry(ctx, installationID, repo, 35)
 	if tErr != nil {
-		return SyncAuditResult{}, tErr
+		if !errors.Is(tErr, errActionsUnavailable) || len(workflows) != 0 {
+			return SyncAuditResult{}, tErr
+		}
+		cacheSnap = domain.CacheSnapshot{RepoID: repo.ID, CapturedAt: time.Now().UTC()}
+	}
+	if err := ctx.Err(); err != nil {
+		return SyncAuditResult{}, err
 	}
 	runs, jobs, observationDays := analyzer.BoundObservationWindow(runs, jobs, time.Now().UTC(), 14)
 
@@ -120,6 +127,24 @@ func (o *Orchestrator) SyncAndAuditRepository(
 		}
 	}
 
+	var currentCancellationIDs []string
+	unknownIncompleteWorkflow := false
+	for _, run := range runs {
+		if !run.JobsIncomplete || run.WorkflowPath != "" {
+			continue
+		}
+		matched := false
+		for _, wf := range workflows {
+			if wf.GitHubWorkflowID != 0 && wf.GitHubWorkflowID == run.WorkflowID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			unknownIncompleteWorkflow = true
+			break
+		}
+	}
 	wfByPath := make(map[string]domain.WorkflowFile, len(workflows))
 	for _, wf := range workflows {
 		wfByPath[wf.Path] = wf
@@ -138,7 +163,19 @@ func (o *Orchestrator) SyncAndAuditRepository(
 			continue
 		}
 
+		incompleteJobs := unknownIncompleteWorkflow
+		for _, run := range wfRuns {
+			if run.JobsIncomplete {
+				incompleteJobs = true
+				break
+			}
+		}
 		for _, f := range wfFindings {
+			if f.RuleID == domain.RuleConcurrencyCancel && incompleteJobs && f.Evidence.Replay != nil {
+				f.Evidence.Replay.ReviewReason = "Some workflow job history could not be retrieved; run a fresh scan before considering cancellation."
+				f.Evidence.Replay.RoundedMinutes = nil
+				f.EstMonthlySavingsUSD, f.EstMonthlyMinsSaved, f.EstPRLatencySavedSec = 0, 0, 0
+			}
 			// Evidence remains useful when a workflow needs manual review.
 			if r := f.Evidence.Replay; r == nil || r.ReviewReason == "" {
 				pRes, pErr := o.patcher.PatchAndVerify(ctx, repo, wf, f)
@@ -157,7 +194,19 @@ func (o *Orchestrator) SyncAndAuditRepository(
 				saved.PatchedYAML = f.PatchedYAML
 				f = saved
 			}
+			if f.RuleID == domain.RuleConcurrencyCancel {
+				currentCancellationIDs = append(currentCancellationIDs, f.ID)
+			}
 			out.Findings = append(out.Findings, f)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return SyncAuditResult{}, err
+	}
+	if o.store != nil {
+		if e := o.store.ReconcileCancellationFindings(ctx, repo.ID, currentCancellationIDs); e != nil {
+			return SyncAuditResult{}, e
 		}
 	}
 

@@ -35,9 +35,9 @@ func TestResolveRunnerSpec_2026RatesAndEdgeCases(t *testing.T) {
 		{"macos_standard", []string{"macos-15"}, true, 0.062, domain.OSMacOS, domain.ArchARM64, 4},
 		{"macos_xlarge", []string{"macos-latest-xlarge"}, true, 0.102, domain.OSMacOS, domain.ArchARM64, 12},
 		{"windows_8core", []string{"windows-2022-8-cores"}, true, 0.042, domain.OSWindows, domain.ArchX64, 8},
-		{"self_hosted_zero_github_fee", []string{"self-hosted", "linux", "arm64"}, true, 0.0, domain.OSSelfHosted, domain.ArchARM64, 2},
-		{"custom_override_case_insensitive", []string{"MY-ARC-RUNNER"}, true, 0.0025, domain.OSLinux, domain.ArchX64, 2},
-		{"empty_labels_safe_fallback", nil, true, 0.006, domain.OSLinux, domain.ArchX64, 2},
+		{"self_hosted_zero_github_fee", []string{"self-hosted", "linux", "arm64"}, true, 0.0, domain.OSSelfHosted, domain.ArchARM64, 0},
+		{"custom_override_case_insensitive", []string{"MY-ARC-RUNNER"}, true, 0.0025, "", "", 0},
+		{"empty_labels_unknown", nil, true, 0, "", "", 0},
 	}
 
 	for _, tc := range cases {

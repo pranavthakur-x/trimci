@@ -18,10 +18,11 @@ import (
 )
 
 type usageDay struct {
-	Date     string  `json:"date"`
-	JobCount int     `json:"job_count"`
-	Minutes  int     `json:"minutes"`
-	Cost     float64 `json:"cost"`
+	Date            string  `json:"date"`
+	JobCount        int     `json:"job_count"`
+	Minutes         int     `json:"minutes"`
+	Cost            float64 `json:"cost"`
+	UnknownRateJobs int     `json:"unknown_rate_jobs"`
 }
 
 func recentUsage(now time.Time, jobs []domain.WorkflowJob) []usageDay {
@@ -37,7 +38,11 @@ func recentUsage(now time.Time, jobs []domain.WorkflowJob) []usageDay {
 		day := &days[int(job.StartedAt.Sub(start).Hours()/24)]
 		day.JobCount++
 		day.Minutes += job.BilledMinutes
-		day.Cost += job.EstimatedCostUSD
+		if job.RateKnown {
+			day.Cost += job.EstimatedCostUSD
+		} else {
+			day.UnknownRateJobs++
+		}
 	}
 	for i := range days {
 		days[i].Cost = math.Round(days[i].Cost*1000) / 1000
@@ -191,6 +196,20 @@ func reviewFinding(f domain.Finding) domain.Finding {
 		f.Title = "Review overlapping PR runs"
 		f.Rationale = f.Evidence.Summary
 		f.UnifiedDiffPreview = ""
+	} else {
+		// Copy before redacting: memory-store findings may share this pointer.
+		replay := *f.Evidence.Replay
+		f.Evidence.Replay = &replay
+		if replay.Overlaps > 0 && !replay.HistoryChecked {
+			if replay.ReviewReason != "" {
+				replay.ReviewReason += " "
+			}
+			replay.ReviewReason += "Run another audit to review the historical jobs before considering cancellation."
+		}
+		if replay.ReviewReason != "" || (f.RepoID > 0 && replay.Overlaps == 0) {
+			replay.RoundedMinutes = nil
+			f.UnifiedDiffPreview = ""
+		}
 	}
 	return f
 }

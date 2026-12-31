@@ -51,6 +51,7 @@ type Store interface {
 
 	// Findings, Auto-PRs, Benchmarks & Realized ROI Ledger
 	UpsertFinding(ctx context.Context, f domain.Finding) (domain.Finding, error)
+	ReconcileCancellationFindings(ctx context.Context, repoID int64, currentIDs []string) error
 	GetFinding(ctx context.Context, findingID string) (domain.Finding, error)
 	ListFindings(ctx context.Context, repoID int64) ([]domain.Finding, error)
 	ListAllFindings(ctx context.Context) ([]domain.Finding, error)

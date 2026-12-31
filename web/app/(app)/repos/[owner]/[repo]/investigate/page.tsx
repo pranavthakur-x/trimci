@@ -6,6 +6,7 @@ import { RepoHeader } from "@/components/RepoHeader";
 import { useWorkspace } from "@/components/WorkspaceProvider";
 import { api } from "@/lib/api";
 import { StepBreakdown } from "@/components/RunEvidence";
+import { runEvidenceEnabled } from "@/lib/runEvidence";
 import type { StepProfile } from "@/lib/types";
 import { findRepo, repoFindings } from "@/lib/format";
 
@@ -105,11 +106,13 @@ export default function RepoFailuresPage() {
           </p>
         ) : (
           <>
-            <StepBreakdown
-              repo={rv.repository.full_name}
-              profile={report?.profile}
-              overlaps={overlaps}
-            />
+            {runEvidenceEnabled && (
+              <StepBreakdown
+                repo={rv.repository.full_name}
+                profile={report?.profile}
+                overlaps={overlaps}
+              />
+            )}
             <section className="card settings-card investigate-failures">
               <h2>Failed jobs &amp; flaky tests</h2>
               {report?.failures?.length ? (

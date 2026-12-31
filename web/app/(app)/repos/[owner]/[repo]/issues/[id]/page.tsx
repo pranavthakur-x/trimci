@@ -17,6 +17,7 @@ import {
 import { motion } from "motion/react";
 import { ChatPanel } from "@/components/ChatPanel";
 import { ReplayEvidence } from "@/components/RunEvidence";
+import { replayReviewReason, runEvidenceEnabled } from "@/lib/runEvidence";
 import { DiffView } from "@/components/DiffView";
 import { SPRING_SNAPPY } from "@/components/MotionPrimitives";
 import { useWorkspace } from "@/components/WorkspaceProvider";
@@ -112,6 +113,16 @@ export default function IssuePage() {
   const evidence = finding.evidence;
   const isReplay = finding.rule_id === "CONCURRENCY_CANCEL";
   const impact = findingImpact(finding, rv.repository.is_private);
+  const reviewReason = replayReviewReason(evidence.replay);
+  const canPreviewReplay =
+    runEvidenceEnabled && evidence.replay && evidence.replay.overlaps > 0 &&
+    !reviewReason && finding.unified_diff_preview;
+  const verificationSteps = isReplay && !canPreviewReplay
+    ? [
+        "Review whether deployment, publishing, migrations or cleanup work must finish.",
+        "Check the existing concurrency policy and required checks before making changes.",
+      ]
+    : impact.validationSteps;
 
   async function runAction(action: string) {
     if (!session.workspace || session.workspace.role === "viewer") return;
@@ -180,7 +191,11 @@ export default function IssuePage() {
       <div className="page-body issue-layout">
         <div className="issue-main">
           {isReplay ? (
-            <ReplayEvidence repo={rv.repository.full_name} finding={finding} />
+            runEvidenceEnabled ? (
+              <ReplayEvidence repo={rv.repository.full_name} finding={finding} />
+            ) : (
+              <p className="muted">Run evidence is currently unavailable.</p>
+            )
           ) : (
             <>
               <section className="card impact-card">
@@ -275,7 +290,7 @@ export default function IssuePage() {
           )}
           {pr ? <PRProgressBar pr={pr} /> : null}
 
-          {(!isReplay || (evidence.replay && finding.unified_diff_preview)) && (
+          {(!isReplay || canPreviewReplay) && (
             <div id={isReplay ? "cancellation-preview" : undefined}>
               <DiffView
                 diffText={finding.unified_diff_preview}
@@ -286,23 +301,25 @@ export default function IssuePage() {
             </div>
           )}
 
-          <section className="card validation-guide-card">
-            <div className="validation-guide-head">
-              <h2>
-                <ShieldCheck size={16} aria-hidden="true" />
-                {isReplay ? "How to verify" : "Pre-merge validation checklist"}
-              </h2>
-              <span className="validation-std-pill">{impact.standard}</span>
-            </div>
-            <ul className="validation-steps-list">
-              {impact.validationSteps.map((step) => (
-                <li key={step}>
-                  <CheckCircle2 size={14} aria-hidden="true" />
-                  <span>{step}</span>
-                </li>
-              ))}
-            </ul>
-          </section>
+          {(!isReplay || runEvidenceEnabled) && (
+            <section className="card validation-guide-card">
+              <div className="validation-guide-head">
+                <h2>
+                  <ShieldCheck size={16} aria-hidden="true" />
+                  {isReplay ? "How to verify" : "Pre-merge validation checklist"}
+                </h2>
+                <span className="validation-std-pill">{impact.standard}</span>
+              </div>
+              <ul className="validation-steps-list">
+                {verificationSteps.map((step) => (
+                  <li key={step}>
+                    <CheckCircle2 size={14} aria-hidden="true" />
+                    <span>{step}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
 
         <aside className="issue-rail">

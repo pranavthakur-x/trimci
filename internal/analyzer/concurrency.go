@@ -83,13 +83,19 @@ func (*concurrencyCancelRule) Detect(ctx context.Context, in *AnalysisInput) ([]
 	if !pw.HasEvent("pull_request") {
 		return nil, nil
 	}
-	if c := pw.Workflow.Concurrency; c != nil && c.CancelInProgress != nil && c.CancelInProgress.Value {
-		return nil, nil
-	}
 
 	replay := pricing.SimulateConcurrencyCancellation(ctx, in.Runs, in.JobsByRun)
 	review := ConcurrencyReviewReason(pw)
-	if replay.Overlaps == 0 && (len(in.Runs) > 0 || review != "") {
+	if review == "" {
+		review = replay.ReviewReason
+	}
+	historyReview := historicalConcurrencyReviewReason(pw, replay.ObservedJobNames)
+	if review == "" {
+		review = historyReview
+	}
+	replay.HistoryChecked = replay.Overlaps > 0
+	replay.ObservedJobNames = nil
+	if replay.Overlaps == 0 && (len(in.Runs) > 0 || in.Workflow.RepoID > 0 || review != "") {
 		return nil, nil
 	}
 	summary := "No run history. Check for overlapping PR runs before enabling cancellation."
@@ -111,4 +117,31 @@ func (*concurrencyCancelRule) Detect(ctx context.Context, in *AnalysisInput) ([]
 		Rationale: "A newer commit can make an older PR check unnecessary. Review what can safely stop. Cancellation takes time and may leave cleanup running.",
 		Evidence:  evidence, Patch: domain.PatchSpec{RuleID: domain.RuleConcurrencyCancel},
 	}}, nil
+}
+
+// Recorded job names are GitHub's display names, which may differ from job IDs.
+// A unique literal match is required; matrix and expression names cannot be
+// reliably mapped back to the current workflow. Step labels can expose hazards
+// in older revisions even when the current workflow is simple.
+func historicalConcurrencyReviewReason(pw *astutil.ParsedWorkflow, jobNames []string) string {
+	names := map[string]int{}
+	for id, job := range pw.Workflow.Jobs {
+		if job == nil || job.Strategy != nil {
+			continue
+		}
+		name := id
+		if job.Name != nil {
+			name = job.Name.Value
+		}
+		if strings.Contains(name, "${{") {
+			continue
+		}
+		names[strings.TrimSpace(name)]++
+	}
+	for _, jobName := range jobNames {
+		if strings.TrimSpace(jobName) == "" || names[strings.TrimSpace(jobName)] != 1 {
+			return "A recorded job cannot be uniquely matched to the current workflow; review the historical run before cancellation."
+		}
+	}
+	return ""
 }

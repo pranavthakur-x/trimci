@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -65,9 +64,6 @@ func ParseScenarioWorkflow(ctx context.Context, path string, raw []byte) (*astut
 	return pw, nil
 }
 
-// A platform prefix alone is insufficient to price custom runner pools.
-var hostedRunner = regexp.MustCompile(`^(ubuntu-(slim|(latest|[0-9]{2}\.[0-9]{2})(-arm)?(-(4|8|16|32|64)-cores?|-(4|8|16|32|64)core|-gpu)?)|windows-(latest|[0-9]{4})(-arm|-(4|8|16|32|64)-cores?|-gpu)?|macos-(latest|[0-9]{2})(-intel|-large|-xlarge)?)$`)
-
 func Project(ctx context.Context, pw *astutil.ParsedWorkflow, cfg domain.RepoConfig, s Scenario) Projection {
 	var p Projection
 	if pw == nil {
@@ -90,18 +86,10 @@ func Project(ctx context.Context, pw *astutil.ParsedWorkflow, cfg domain.RepoCon
 			j.Runner = job.RunsOn.Labels[0].Value
 			j.Copies = matrixCopies(job)
 			spec := pricing.ResolveRunnerSpec(ctx, []string{j.Runner}, !s.Public, cfg.CustomRunnerRatesPerMin)
-			configured := false
-			for label := range cfg.CustomRunnerRatesPerMin {
-				if strings.EqualFold(label, j.Runner) {
-					configured = true
-					break
-				}
-			}
-			label := strings.ToLower(j.Runner)
 			switch {
 			case j.Copies == 0:
 				j.Excluded = "Dynamic or complex matrix"
-			case !configured && (spec.IsSelfHosted || !hostedRunner.MatchString(label)):
+			case !spec.RateKnown:
 				j.Excluded = "Unknown runner rate"
 			default:
 				j.Rate = spec.RatePerMinUSD
@@ -144,6 +132,9 @@ func (p Projection) PriceRunnerChange(ctx context.Context, s Scenario, f domain.
 	for _, j := range p.Jobs {
 		if j.Job == f.JobID && j.Excluded == "" && j.Runner == f.Patch.CurrentRunner {
 			next := pricing.ResolveRunnerSpec(ctx, []string{f.Patch.RecommendedRunner}, !s.Public, nil)
+			if !next.RateKnown {
+				return 0
+			}
 			return max(0, cents(float64(j.Copies*s.MinutesPerJob)*float64(s.MonthlyRuns)*(j.Rate-next.RatePerMinUSD)))
 		}
 	}

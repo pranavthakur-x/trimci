@@ -82,23 +82,24 @@ type WorkflowFile struct {
 
 // WorkflowRun represents a macro-level GitHub Actions workflow execution (`workflow_run`).
 type WorkflowRun struct {
-	ID           int64     `json:"id"`
-	RepoID       int64     `json:"repo_id"`
-	WorkflowID   int64     `json:"workflow_id"`
-	WorkflowPath string    `json:"workflow_path"`
-	Event        string    `json:"event"`
-	HeadBranch   string    `json:"head_branch"`
-	HeadSHA      string    `json:"head_sha"`
-	PRNumber     int       `json:"pr_number,omitempty"`
-	IsForkPR     bool      `json:"is_fork_pr"`
-	AuthorLogin  string    `json:"author_login,omitempty"`
-	ChangedFiles []string  `json:"changed_files,omitempty"` // populated for sampled PR runs
-	RunAttempt   int       `json:"run_attempt"`
-	Status       string    `json:"status"`
-	Conclusion   string    `json:"conclusion"`
-	CreatedAt    time.Time `json:"created_at"`
-	StartedAt    time.Time `json:"started_at"`
-	CompletedAt  time.Time `json:"completed_at"`
+	JobsIncomplete bool      `json:"-"` // transient; the latest job list was incomplete
+	ID             int64     `json:"id"`
+	RepoID         int64     `json:"repo_id"`
+	WorkflowID     int64     `json:"workflow_id"`
+	WorkflowPath   string    `json:"workflow_path"`
+	Event          string    `json:"event"`
+	HeadBranch     string    `json:"head_branch"`
+	HeadSHA        string    `json:"head_sha"`
+	PRNumber       int       `json:"pr_number,omitempty"`
+	IsForkPR       bool      `json:"is_fork_pr"`
+	AuthorLogin    string    `json:"author_login,omitempty"`
+	ChangedFiles   []string  `json:"changed_files,omitempty"` // populated for sampled PR runs
+	RunAttempt     int       `json:"run_attempt"`
+	Status         string    `json:"status"`
+	Conclusion     string    `json:"conclusion"`
+	CreatedAt      time.Time `json:"created_at"`
+	StartedAt      time.Time `json:"started_at"`
+	CompletedAt    time.Time `json:"completed_at"`
 }
 
 // ProbeMetrics holds optional Tier-2 zero-egress CPU & RAM utilization metrics.
@@ -146,6 +147,7 @@ type WorkflowJob struct {
 	DurationSeconds  int           `json:"duration_seconds"`
 	BilledMinutes    int           `json:"billed_minutes"`
 	RatePerMinUSD    float64       `json:"rate_per_min_usd"`
+	RateKnown        bool          `json:"rate_known"`
 	EstimatedCostUSD float64       `json:"estimated_cost_usd"`
 	Signals          []LogSignals  `json:"signals,omitempty"`
 	Steps            []JobStep     `json:"steps,omitempty"`

@@ -249,17 +249,10 @@ func normalizeTelemetry(in *AnalysisInput) {
 		} else if j.DurationSeconds < 0 {
 			j.DurationSeconds = 0
 		}
-		if j.RatePerMinUSD == 0 && len(j.RunnerLabels) > 0 {
-			spec := pricing.ResolveRunnerSpec(context.Background(), j.RunnerLabels, in.Repo.IsPrivate, in.Repo.Config.CustomRunnerRatesPerMin)
-			j.RatePerMinUSD = spec.RatePerMinUSD
-			j.OS = spec.OS
-			j.Arch = spec.Arch
-			j.VCPUEstimate = spec.VCPU
-		}
 		j.BilledMinutes = pricing.BilledMinutesFromSeconds(j.DurationSeconds)
-		j.EstimatedCostUSD = float64(j.BilledMinutes) * j.RatePerMinUSD
 	}
 
+	pricing.ResolveJobRates(context.Background(), in.Repo, in.Jobs)
 	if len(in.JobsByRun) == 0 && len(in.Jobs) > 0 {
 		for _, j := range in.Jobs {
 			in.JobsByRun[j.RunID] = append(in.JobsByRun[j.RunID], j)

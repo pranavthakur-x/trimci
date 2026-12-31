@@ -13,6 +13,7 @@ import (
 	"github.com/trimci/trimci/internal/apperr"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/obs"
+	"github.com/trimci/trimci/internal/pricing"
 )
 
 // PostgresStore is the production PostgreSQL 16 Store backed by jackc/pgx/v5 connection pooling.
@@ -495,6 +496,18 @@ func (p *PostgresStore) ListWorkflowJobs(ctx context.Context, repoID int64, sinc
 		}
 		out = append(out, j)
 	}
+	if rows.Err() != nil {
+		return nil, rows.Err()
+	}
+	rows.Close()
+	repo, repoErr := p.GetRepository(ctx, repoID)
+	if apperr.IsCode(repoErr, apperr.CodeNotFound) {
+		invalidateUnverifiedRates(ctx, out)
+	} else if repoErr != nil {
+		return nil, repoErr
+	} else {
+		pricing.ResolveJobRates(ctx, repo, out)
+	}
 	return out, nil
 }
 
@@ -615,6 +628,31 @@ func (p *PostgresStore) UpsertFinding(ctx context.Context, f domain.Finding) (sa
 	f.Confidence = domain.ConfidenceLevel(confStr)
 	f.RuleID = domain.RuleID(ruleStr)
 	return f, nil
+}
+
+// ReconcileCancellationFindings removes obsolete open observations while retaining
+// decisions, whose old previews are no longer safe to present.
+func (p *PostgresStore) ReconcileCancellationFindings(ctx context.Context, repoID int64, currentIDs []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if currentIDs == nil {
+		currentIDs = []string{}
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `DELETE FROM findings WHERE repo_id=$1 AND rule_id=$2 AND status=$3 AND NOT (id = ANY($4::text[])) AND NOT EXISTS (SELECT 1 FROM optimization_prs WHERE finding_id=findings.id)`, repoID, string(domain.RuleConcurrencyCancel), string(domain.FindingOpen), currentIDs)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE findings SET unified_diff_preview='', evidence_json='{}', patch_spec_json='{}', est_monthly_savings_usd=0, est_monthly_mins_saved=0, est_pr_latency_saved_s=0, status=CASE WHEN status=$3 THEN $5 ELSE status END, updated_at=now() WHERE repo_id=$1 AND rule_id=$2 AND NOT (id = ANY($4::text[]))`, repoID, string(domain.RuleConcurrencyCancel), string(domain.FindingOpen), currentIDs, string(domain.FindingPRCreated))
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (p *PostgresStore) GetFinding(ctx context.Context, findingID string) (f domain.Finding, err error) {

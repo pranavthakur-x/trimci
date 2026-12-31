@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ type RunnerSpec struct {
 	IsLargerRunner bool
 	IsSelfHosted   bool
 	RatePerMinUSD  float64
+	RateKnown      bool
 }
 
 // ResolveRunnerSpec maps a job's `runs-on` labels to its 2026 GitHub Actions rate (or custom org override).
@@ -31,7 +33,7 @@ func ResolveRunnerSpec(ctx context.Context, labels []string, isPrivateRepo bool,
 	// 1. Check custom org/repo runner overrides first (e.g. Blacksmith, RunsOn, WarpBuild, K8s ARC).
 	for _, raw := range labels {
 		trimmed := strings.TrimSpace(raw)
-		if rate, ok := lookupCaseInsensitive(customRates, trimmed); ok {
+		if rate, ok := lookupCaseInsensitive(customRates, trimmed); ok && rate >= 0 && !math.IsNaN(rate) && !math.IsInf(rate, 0) {
 			osFam, arch, vcpu := inferHardwareFromLabel(trimmed)
 			return RunnerSpec{
 				CanonicalLabel: trimmed,
@@ -41,11 +43,12 @@ func ResolveRunnerSpec(ctx context.Context, labels []string, isPrivateRepo bool,
 				RAMGB:          vcpu * 4,
 				IsSelfHosted:   true,
 				RatePerMinUSD:  rate,
+				RateKnown:      true,
 			}
 		}
 	}
 
-	// 2. Self-hosted fleet check (`self-hosted` label has $0 GitHub platform fee in 2026).
+	// 2. The platform fee does not establish the total cost of a self-hosted fleet.
 	for _, raw := range labels {
 		if strings.EqualFold(strings.TrimSpace(raw), "self-hosted") {
 			_, arch, vcpu := inferMultiLabelHardware(labels)
@@ -61,12 +64,16 @@ func ResolveRunnerSpec(ctx context.Context, labels []string, isPrivateRepo bool,
 		}
 	}
 
-	primary := "ubuntu-latest"
+	primary := ""
 	if len(labels) > 0 && strings.TrimSpace(labels[0]) != "" {
 		primary = strings.ToLower(strings.TrimSpace(labels[0]))
 	}
 
+	if len(labels) != 1 || !isHostedRunnerLabel(primary) {
+		return RunnerSpec{CanonicalLabel: primary}
+	}
 	spec := lookup2026GitHubCatalog(primary)
+	spec.RateKnown = true
 
 	// Public repositories receive standard GitHub-hosted runners for $0/min; larger/GPU runners remain billable.
 	if !isPrivateRepo && !spec.IsLargerRunner {
@@ -75,7 +82,63 @@ func ResolveRunnerSpec(ctx context.Context, labels []string, isPrivateRepo bool,
 	return spec
 }
 
-const osFamPlaceholder = ""
+// ResolveJobRates refreshes persisted rates from current repository settings. Legacy
+// standalone unlabeled positive cost telemetry is retained as an explicit observation.
+func ResolveJobRates(ctx context.Context, repo domain.Repository, jobs []domain.WorkflowJob) {
+	for i := range jobs {
+		j := &jobs[i]
+		if len(j.RunnerLabels) == 0 {
+			// A legacy rate without labels cannot be verified. A standalone positive
+			// cost may instead be an explicitly supplied observation.
+			if j.RateKnown {
+				if j.RatePerMinUSD > 0 {
+					j.EstimatedCostUSD = float64(j.BilledMinutes) * j.RatePerMinUSD
+				}
+				continue
+			}
+			j.RateKnown = j.RatePerMinUSD == 0 && j.EstimatedCostUSD > 0
+			if !j.RateKnown {
+				j.RatePerMinUSD, j.EstimatedCostUSD = 0, 0
+			}
+			continue
+		}
+		spec := ResolveRunnerSpec(ctx, j.RunnerLabels, repo.IsPrivate, repo.Config.CustomRunnerRatesPerMin)
+		j.RateKnown, j.RatePerMinUSD = spec.RateKnown, spec.RatePerMinUSD
+		j.OS, j.Arch, j.VCPUEstimate = spec.OS, spec.Arch, spec.VCPU
+		j.EstimatedCostUSD = float64(j.BilledMinutes) * j.RatePerMinUSD
+	}
+}
+
+// Standard images are named by GitHub. Larger runners have tier labels in
+// the catalog separately; arbitrary platform-prefixed names are not enough.
+var standardHostedLabels = map[string]bool{
+	"ubuntu-slim":   true,
+	"ubuntu-latest": true, "ubuntu-20.04": true, "ubuntu-22.04": true, "ubuntu-24.04": true, "ubuntu-26.04": true,
+	"ubuntu-latest-arm": true, "ubuntu-20.04-arm": true, "ubuntu-22.04-arm": true, "ubuntu-24.04-arm": true, "ubuntu-26.04-arm": true,
+	"windows-latest": true, "windows-2019": true, "windows-2022": true, "windows-2025": true,
+	"windows-2025-vs2026": true, "windows-11-arm": true, "windows-11-vs2026-arm": true,
+	"macos-latest": true, "macos-13": true, "macos-14": true, "macos-15": true, "macos-26": true,
+	"macos-latest-intel": true, "macos-13-intel": true, "macos-14-intel": true, "macos-15-intel": true, "macos-26-intel": true,
+	"xcode-27": true,
+}
+
+var largerHostedLabels = []*regexp.Regexp{
+	regexp.MustCompile(`^ubuntu-(latest|20\.04|22\.04|24\.04|26\.04)(-arm)?(-(4|8|16|32|64)-cores?|-(4|8|16|32|64)core|-gpu)$`),
+	regexp.MustCompile(`^windows-(latest|2019|2022|2025)(-(4|8|16|32|64)-cores?|-gpu)$`),
+	regexp.MustCompile(`^macos-(latest|13|14|15|26)-(large|xlarge)$`),
+}
+
+func isHostedRunnerLabel(label string) bool {
+	if standardHostedLabels[label] {
+		return true
+	}
+	for _, pattern := range largerHostedLabels {
+		if pattern.MatchString(label) {
+			return true
+		}
+	}
+	return false
+}
 
 func lookupCaseInsensitive(m map[string]float64, target string) (float64, bool) {
 	if len(m) == 0 {
@@ -102,14 +165,18 @@ func lookup2026GitHubCatalog(label string) RunnerSpec {
 	}
 
 	// macOS family
-	if strings.HasPrefix(label, "macos") {
+	if strings.HasPrefix(label, "macos") || label == "xcode-27" {
 		if strings.Contains(label, "xlarge") {
 			return RunnerSpec{CanonicalLabel: label, OS: domain.OSMacOS, Arch: domain.ArchARM64, VCPU: 12, RAMGB: 30, IsLargerRunner: true, RatePerMinUSD: 0.102}
 		}
 		if strings.Contains(label, "large") {
 			return RunnerSpec{CanonicalLabel: label, OS: domain.OSMacOS, Arch: domain.ArchX64, VCPU: 12, RAMGB: 30, IsLargerRunner: true, RatePerMinUSD: 0.077}
 		}
-		return RunnerSpec{CanonicalLabel: label, OS: domain.OSMacOS, Arch: domain.ArchARM64, VCPU: 4, RAMGB: 14, IsLargerRunner: false, RatePerMinUSD: 0.062}
+		arch := domain.ArchARM64
+		if strings.HasSuffix(label, "-intel") {
+			arch = domain.ArchX64
+		}
+		return RunnerSpec{CanonicalLabel: label, OS: domain.OSMacOS, Arch: arch, VCPU: 4, RAMGB: 14, IsLargerRunner: false, RatePerMinUSD: 0.062}
 	}
 
 	// Windows family
@@ -132,18 +199,6 @@ func lookup2026GitHubCatalog(label string) RunnerSpec {
 		default:
 			return RunnerSpec{CanonicalLabel: label, OS: domain.OSWindows, Arch: arch, VCPU: 2, RAMGB: 7, IsLargerRunner: false, RatePerMinUSD: 0.010}
 		}
-	}
-
-	// Third-party managed defaults when user hasn't configured customRunnerRatesPerMin yet.
-	if strings.HasPrefix(label, "blacksmith") || strings.HasPrefix(label, "warpbuild") {
-		vcpu := parseCoreTier(label, 4)
-		rate := 0.004 * float64(vcpu/2)
-		return RunnerSpec{CanonicalLabel: label, OS: domain.OSLinux, Arch: arch, VCPU: vcpu, RAMGB: vcpu * 4, IsSelfHosted: true, RatePerMinUSD: rate}
-	}
-	if strings.HasPrefix(label, "runs-on") {
-		vcpu := parseCoreTier(label, 4)
-		rate := 0.0018 * float64(vcpu/2)
-		return RunnerSpec{CanonicalLabel: label, OS: domain.OSLinux, Arch: arch, VCPU: vcpu, RAMGB: vcpu * 4, IsSelfHosted: true, RatePerMinUSD: rate}
 	}
 
 	// Linux family (standard, slim, GPU, larger x64 & ARM64)
@@ -219,17 +274,21 @@ func parseCoreTier(label string, fallback int) int {
 
 func inferHardwareFromLabel(label string) (domain.RunnerOS, domain.RunnerArch, int) {
 	lower := strings.ToLower(label)
-	osFam := domain.OSLinux
-	if strings.Contains(lower, "mac") || strings.Contains(lower, "darwin") {
+	var osFam domain.RunnerOS
+	if strings.Contains(lower, "linux") || strings.Contains(lower, "ubuntu") {
+		osFam = domain.OSLinux
+	} else if strings.Contains(lower, "mac") || strings.Contains(lower, "darwin") {
 		osFam = domain.OSMacOS
 	} else if strings.Contains(lower, "win") {
 		osFam = domain.OSWindows
 	}
-	arch := domain.ArchX64
+	var arch domain.RunnerArch
 	if strings.Contains(lower, "arm") || strings.Contains(lower, "aarch64") {
 		arch = domain.ArchARM64
+	} else if strings.Contains(lower, "x64") || strings.Contains(lower, "x86") {
+		arch = domain.ArchX64
 	}
-	return osFam, arch, parseCoreTier(lower, 2)
+	return osFam, arch, parseCoreTier(lower, 0)
 }
 
 func inferMultiLabelHardware(labels []string) (domain.RunnerOS, domain.RunnerArch, int) {

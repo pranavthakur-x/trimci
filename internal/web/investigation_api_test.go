@@ -416,6 +416,16 @@ func TestInvestigationBillingImportRolesReconciliationAndPreservation(t *testing
 			t.Fatalf("prior billing erased: %+v %v", rec.Billing, e)
 		}
 	}
+	// An unknown-rate job makes the entire day ineligible for reconciliation.
+	if err := s.activeStore().RecordWorkflowJobs(ctx, []domain.WorkflowJob{{ID: 78, RepoID: 99, RunID: 2, StartedAt: start, RunnerLabels: []string{"private-pool"}, BilledMinutes: 10, RatePerMinUSD: .006, EstimatedCostUSD: .06}}); err != nil {
+		t.Fatal(err)
+	}
+	if w = post(admin, matched); w.Code != 400 {
+		t.Fatalf("incomplete day accepted: %d %s", w.Code, w.Body.String())
+	}
+	if rec, e := s.reviewRead(ctx, a.ID, 99); e != nil || rec.Billing == nil || rec.Billing.Estimated != b.Estimated {
+		t.Fatalf("prior billing changed: %+v %v", rec.Billing, e)
+	}
 	if w = post(member, matched); w.Code != 403 {
 		t.Fatalf("member import: %d %s", w.Code, w.Body.String())
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/trimci/trimci/internal/apperr"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/obs"
+	"github.com/trimci/trimci/internal/pricing"
 )
 
 // MemoryStore is a concurrency-safe, race-free in-memory implementation of Store
@@ -429,7 +430,13 @@ func (m *MemoryStore) ListWorkflowJobs(ctx context.Context, repoID int64, since 
 			out = append(out, j)
 		}
 	}
+	repo, exists := m.repos[repoID]
 	m.mu.RUnlock()
+	if exists {
+		pricing.ResolveJobRates(ctx, repo, out)
+	} else {
+		invalidateUnverifiedRates(ctx, out)
+	}
 	return out, nil
 }
 
@@ -522,6 +529,50 @@ func (m *MemoryStore) UpsertFinding(ctx context.Context, f domain.Finding) (doma
 	m.findings[f.ID] = f
 	m.fingerprints[fpKey] = f.ID
 	return f, nil
+}
+
+// ReconcileCancellationFindings removes obsolete open observations and strips stale
+// previews from findings carrying a user decision.
+func (m *MemoryStore) ReconcileCancellationFindings(ctx context.Context, repoID int64, currentIDs []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current := make(map[string]bool, len(currentIDs))
+	for _, id := range currentIDs {
+		current[id] = true
+	}
+	for id, f := range m.findings {
+		if f.RepoID != repoID || f.RuleID != domain.RuleConcurrencyCancel || current[id] {
+			continue
+		}
+		if f.Status == domain.FindingOpen {
+			for _, pr := range m.prs {
+				if pr.FindingID == id {
+					f.Status = domain.FindingPRCreated
+					break
+				}
+			}
+		}
+		if f.Status == domain.FindingOpen {
+			delete(m.findings, id)
+			delete(m.fingerprints, int64Key(repoID)+"|"+f.Fingerprint)
+		} else {
+			f.UnifiedDiffPreview = ""
+			f.PatchedYAML = nil
+			f.Evidence = domain.Evidence{}
+			f.Patch = domain.PatchSpec{}
+			f.EstMonthlySavingsUSD = 0
+			f.EstMonthlyMinsSaved = 0
+			f.EstPRLatencySavedSec = 0
+			m.findings[id] = f
+		}
+	}
+	return nil
 }
 
 func (m *MemoryStore) GetFinding(ctx context.Context, findingID string) (domain.Finding, error) {

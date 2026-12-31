@@ -3,6 +3,7 @@ package pricing
 import (
 	"cmp"
 	"context"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -45,9 +46,13 @@ func SimulateConcurrencyCancellation(ctx context.Context, runs []domain.Workflow
 				old.Conclusion == "cancelled" || !old.CompletedAt.After(next.CreatedAt) {
 				continue
 			}
-			pair, delta := overlapJobs(old, next, jobsByRun[old.ID])
+			pair, delta, names, hazard := overlapJobs(old, next, jobsByRun[old.ID])
 			if pair.Jobs == 0 {
 				continue
+			}
+			out.ObservedJobNames = append(out.ObservedJobNames, names...)
+			if hazard {
+				out.ReviewReason = "Recorded jobs or steps include cleanup, deployment or other work that may need to finish; review the historical run before cancellation."
 			}
 			out.Overlaps++
 			out.Seconds += pair.Seconds
@@ -55,7 +60,7 @@ func SimulateConcurrencyCancellation(ctx context.Context, runs []domain.Workflow
 			out.Pairs = append(out.Pairs, pair)
 		}
 	}
-	if out.Overlaps > 0 {
+	if out.Overlaps > 0 && out.ReviewReason == "" {
 		out.RoundedMinutes = &minutes
 	}
 	slices.SortFunc(out.Pairs, func(a, b domain.Overlap) int {
@@ -68,9 +73,11 @@ func SimulateConcurrencyCancellation(ctx context.Context, runs []domain.Workflow
 	return out
 }
 
-func overlapJobs(old, next domain.WorkflowRun, jobs []domain.WorkflowJob) (domain.Overlap, int) {
+func overlapJobs(old, next domain.WorkflowRun, jobs []domain.WorkflowJob) (domain.Overlap, int, []string, bool) {
 	pair := domain.Overlap{PR: old.PRNumber, OlderID: old.ID, NewerID: next.ID, CreatedAt: old.CreatedAt, ReplacedAt: next.CreatedAt, CompletedAt: old.CompletedAt}
 	minutes := 0
+	var names []string
+	hazard := false
 	seen := map[int64]bool{}
 	for _, j := range jobs {
 		if j.ID <= 0 || seen[j.ID] || j.RunID != old.ID || j.RepoID != old.RepoID || j.WorkflowID != old.WorkflowID ||
@@ -85,6 +92,8 @@ func overlapJobs(old, next domain.WorkflowRun, jobs []domain.WorkflowJob) (domai
 			continue
 		}
 		seen[j.ID] = true
+		names = append(names, j.Name)
+		hazard = hazard || historicalCancellationRisk(j)
 		pair.Jobs++
 		pair.Seconds += seconds
 		minutes += BilledMinutesFromSeconds(full) - BilledMinutesFromSeconds(shortened)
@@ -97,5 +106,22 @@ func overlapJobs(old, next domain.WorkflowRun, jobs []domain.WorkflowJob) (domai
 		return cmp.Compare(a.ID, b.ID)
 	})
 	pair.Examples = pair.Examples[:min(len(pair.Examples), 5)]
-	return pair, minutes
+	return pair, minutes, names, hazard
+}
+
+// historicalCancellationRisk checks labels for concrete work that may need to
+// finish. Normal post-action labels such as Post actions/checkout are allowed.
+var historicalHazard = regexp.MustCompile(`(?i)\b(clean[ -]?up|tear[ -]?down|deploy\w*|publish\w*|release\w*|migrat\w*|terraform|kubectl)\b`)
+
+func historicalCancellationRisk(job domain.WorkflowJob) bool {
+	normalize := func(label string) string { return strings.NewReplacer("_", " ", "-", " ").Replace(label) }
+	if historicalHazard.MatchString(normalize(job.Name)) {
+		return true
+	}
+	for _, step := range job.Steps {
+		if historicalHazard.MatchString(normalize(step.Name)) {
+			return true
+		}
+	}
+	return false
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -610,6 +611,7 @@ func jobFromGitHub(ctx context.Context, repo domain.Repository, dRun domain.Work
 		DurationSeconds:  durSec,
 		BilledMinutes:    billed,
 		RatePerMinUSD:    spec.RatePerMinUSD,
+		RateKnown:        spec.RateKnown,
 		EstimatedCostUSD: float64(billed) * spec.RatePerMinUSD,
 		Steps:            steps,
 		StartedAt:        gj.GetStartedAt().Time,
@@ -673,6 +675,8 @@ func (g *LiveGitHubGateway) FetchCompletedRun(ctx context.Context, repo domain.R
 	return run, jobs, nil
 }
 
+var errActionsUnavailable = errors.New("GitHub Actions run history unavailable")
+
 // FetchRecentTelemetry performs a bounded, rate-limit-aware 14-day backfill of workflow runs, jobs,
 // stratified log samples (max 8 logs sampled to protect quota), cache storage snapshot, and open PR refs.
 func (g *LiveGitHubGateway) FetchRecentTelemetry(
@@ -713,9 +717,13 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 	g.recordRate(installationID, resp)
 	if rErr != nil {
 		if resp != nil && (resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusNotFound) {
-			return nil, nil, nil, domain.CacheSnapshot{RepoID: repo.ID, CapturedAt: time.Now().UTC()}, nil, nil
+			return nil, nil, nil, domain.CacheSnapshot{}, nil, errActionsUnavailable
 		}
 		return nil, nil, nil, domain.CacheSnapshot{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchRecentTelemetry", "failed listing workflow runs", rErr)
+	}
+
+	if wfRuns == nil {
+		return nil, nil, nil, domain.CacheSnapshot{}, nil, fmt.Errorf("GitHub returned no workflow run listing")
 	}
 
 	sampledLogs := 0
@@ -728,11 +736,12 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 				continue
 			}
 			dRun := runFromGitHub(repo, wr)
-			runs = append(runs, dRun)
 
 			// Check adaptive rate-limit reserve before fetching per-run jobs.
 			if cfg.RateLimiter != nil {
 				if ok, _ := cfg.RateLimiter.AllowBackgroundWork(installationID, time.Now().UTC()); !ok {
+					dRun.JobsIncomplete = true
+					runs = append(runs, dRun)
 					continue
 				}
 			}
@@ -742,9 +751,20 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 				ListOptions: github.ListOptions{PerPage: 100},
 			})
 			g.recordRate(installationID, jResp)
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, domain.CacheSnapshot{}, nil, err
+			}
 			if jErr != nil || ghJobs == nil || int(ghJobs.GetTotalCount()) > len(ghJobs.Jobs) {
+				dRun.JobsIncomplete = true
+				runs = append(runs, dRun)
 				continue
 			}
+			for _, gj := range ghJobs.Jobs {
+				if gj == nil || gj.GetRunID() != dRun.ID || int(gj.GetRunAttempt()) != dRun.RunAttempt || gj.GetStatus() != "completed" {
+					dRun.JobsIncomplete = true
+				}
+			}
+			runs = append(runs, dRun)
 
 			for _, gj := range ghJobs.Jobs {
 				if gj == nil || gj.GetRunID() != dRun.ID || int(gj.GetRunAttempt()) != dRun.RunAttempt || gj.GetStatus() != "completed" {

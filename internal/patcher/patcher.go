@@ -50,6 +50,17 @@ func (e *Engine) PatchAndVerify(ctx context.Context, repo domain.Repository, wf 
 	)
 	defer span.End(&err)
 
+	if finding.RuleID == domain.RuleConcurrencyCancel || finding.Patch.RuleID == domain.RuleConcurrencyCancel {
+		if replay := finding.Evidence.Replay; replay != nil {
+			if replay.ReviewReason != "" {
+				return PatchResult{}, apperr.New(apperr.CodeValidationFailed, "patcher.Engine.PatchAndVerify", replay.ReviewReason)
+			}
+			if replay.Overlaps > 0 && !replay.HistoryChecked {
+				return PatchResult{}, apperr.New(apperr.CodeValidationFailed, "patcher.Engine.PatchAndVerify", "Run another audit to review the historical jobs before considering cancellation.")
+			}
+		}
+	}
+
 	beforeParsed, pErr := astutil.ParseWorkflow(ctx, wf.Path, wf.RawYAML)
 	if pErr != nil {
 		return PatchResult{}, pErr

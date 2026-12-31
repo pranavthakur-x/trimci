@@ -116,7 +116,7 @@ jobs:
 		t.Fatal("missing preview or unexpected projection")
 	}
 	replay := dash.Findings[0].Evidence.Replay
-	if replay == nil || replay.Overlaps != 6 || len(replay.Pairs) != 5 || replay.Seconds != 540 || replay.RoundedMinutes == nil || *replay.RoundedMinutes != 6 {
+	if replay == nil || !replay.HistoryChecked || replay.Overlaps != 6 || len(replay.Pairs) != 5 || replay.Seconds != 540 || replay.RoundedMinutes == nil || *replay.RoundedMinutes != 6 {
 		t.Fatalf("replay %+v", replay)
 	}
 	for _, pair := range replay.Pairs {
@@ -136,5 +136,55 @@ func TestLegacyCancellationRequiresNewEvidence(t *testing.T) {
 	f.RuleID = domain.RuleMissingDepCache
 	if got := reviewFinding(f); got.EstMonthlySavingsUSD != 9 {
 		t.Fatal("unrelated rule changed")
+	}
+}
+
+func TestReviewFindingMasksUnverifiedAndManualReplay(t *testing.T) {
+	minutes := 8
+	for _, tc := range []struct {
+		name       string
+		checked    bool
+		reason     string
+		wantReview bool
+	}{
+		{"legacy positive", false, "", true},
+		{"checked manual with stale fields", true, "Recorded cleanup needs review.", true},
+		{"legacy manual", false, "Recorded cleanup needs review.", true},
+		{"checked safe", true, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replay := &domain.ConcurrencyReplay{HistoryChecked: tc.checked, Overlaps: 1, Seconds: 480, RoundedMinutes: &minutes, ReviewReason: tc.reason}
+			original := domain.Finding{RuleID: domain.RuleConcurrencyCancel, UnifiedDiffPreview: "diff", Evidence: domain.Evidence{Replay: replay}}
+			got := reviewFinding(original)
+			if got.Evidence.Replay.Seconds != 480 || got.Evidence.Replay.Overlaps != 1 {
+				t.Fatal("raw observation was lost")
+			}
+			if tc.wantReview {
+				if got.UnifiedDiffPreview != "" || got.Evidence.Replay.RoundedMinutes != nil || got.Evidence.Replay.ReviewReason == "" {
+					t.Fatalf("unsafe replay exposed: %+v", got)
+				}
+				if original.Evidence.Replay.RoundedMinutes == nil || original.Evidence.Replay.ReviewReason != tc.reason {
+					t.Fatal("stored replay mutated")
+				}
+			} else if got.UnifiedDiffPreview == "" || got.Evidence.Replay.RoundedMinutes == nil {
+				t.Fatal("checked replay suppressed")
+			}
+		})
+	}
+}
+
+func TestReviewFindingMasksRepositoryReplayWithoutOverlap(t *testing.T) {
+	minutes := 8
+	f := domain.Finding{RepoID: 1, RuleID: domain.RuleConcurrencyCancel, UnifiedDiffPreview: "stale diff", Evidence: domain.Evidence{Replay: &domain.ConcurrencyReplay{RoundedMinutes: &minutes}}}
+	got := reviewFinding(f)
+	if got.UnifiedDiffPreview != "" || got.Evidence.Replay.RoundedMinutes != nil {
+		t.Fatalf("unobserved overlap exposed a patch: %+v", got)
+	}
+	if f.Evidence.Replay.RoundedMinutes == nil {
+		t.Fatal("original replay mutated")
+	}
+	f.RepoID = 0
+	if got := reviewFinding(f); got.UnifiedDiffPreview == "" {
+		t.Fatal("static preview was suppressed")
 	}
 }

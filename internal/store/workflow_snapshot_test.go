@@ -40,6 +40,7 @@ func TestWorkflowSnapshotPostgres(t *testing.T) {
 }
 
 func checkSnapshot(t *testing.T, st store.Store, id int64) {
+	checkCancellationReconciliation(t, st, id)
 	checkProfilePersistence(t, st, id)
 	t.Helper()
 	ctx := t.Context()

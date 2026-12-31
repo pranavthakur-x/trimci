@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { ArrowUpRight, ChevronDown, GitPullRequest } from "lucide-react";
 import { repoHref, workflowFile } from "@/lib/format";
+import { replayReviewReason } from "@/lib/runEvidence";
 import type { Finding, StepProfile } from "@/lib/types";
 
 function duration(seconds: number) {
@@ -188,7 +189,8 @@ export function ReplayEvidence({
   finding: Finding;
 }) {
   const r = finding.evidence.replay;
-  const minutes = r?.rounded_minutes;
+  const reviewReason = replayReviewReason(r);
+  const minutes = reviewReason ? undefined : r?.rounded_minutes;
   return (
     <section className="card replay-card">
       <h2>Why cancel this run?</h2>
@@ -221,7 +223,7 @@ export function ReplayEvidence({
             </div>
           </div>
           <p>
-            {r.review_reason ||
+            {reviewReason ||
               "GitHub rounds each job up to a minute. Cancellation can take time, so this estimate is an upper bound for the sample. Actual savings are unverified."}
           </p>
           <h3>Run evidence</h3>
@@ -272,7 +274,7 @@ export function ReplayEvidence({
             : "Run a new audit with the updated API to check for overlapping PR runs."}
         </p>
       )}
-      {r && finding.unified_diff_preview && (
+      {r && r.overlaps > 0 && !reviewReason && finding.unified_diff_preview && (
         <a className="replay-preview" href="#cancellation-preview">
           Preview YAML change <ChevronDown size={14} aria-hidden="true" />
         </a>

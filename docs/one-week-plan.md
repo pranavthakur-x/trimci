@@ -67,3 +67,36 @@ These are independent observations. A slow install does not establish a cache pr
 - No fabricated time or price figures, duplicated jobs, unauthorized evidence, changes to credit policy or writes to customer repositories. Disable the new UI independently if needed. Retain the replay correctness fix.
 
 **If the week gets tight** · Preserve the replay correction, paired evidence, tested diff and a simple top-five step table. Drop extra visualizations first. Defer cache effectiveness, script traversal, general simulation, cross-repository rollouts and automatic benchmarking. [setup-node can already enable caching](https://github.com/actions/setup-node) and [cache matches can be partial](https://github.com/actions/cache), so the next cache study needs attributable restore, install and save measurements.
+
+## Fixture validation walkthrough
+
+Run from the repository root. The focused tests cover existing concurrency policies and cleanup-sensitive history, stale finding reconciliation, unknown runner rates, replay and the step profiler. In `TestRunEvidenceWalkthrough`, inspect the `/api/v1/dashboard` fixture response and compare its five latest pairs with their source run timestamps. Its replay total covers all six pairs.
+
+```sh
+export PATH="$HOME/go/bin:$PATH"
+go test -count=1 ./internal/analyzer ./internal/patcher ./internal/pricing ./internal/investigation ./internal/ghapp ./internal/store ./internal/web
+```
+
+For PostgreSQL coverage, point `TEST_DATABASE_URL` at a disposable database and run the conditional tests. They skip when the variable is absent.
+
+```sh
+export TEST_DATABASE_URL='<disposable PostgreSQL connection string>'
+go test -count=1 ./internal/store -run 'TestWorkflowSnapshotPostgres|TestPostgresJobReadRefreshesLegacyRates'
+go test -count=1 ./internal/web -run 'TestInvestigationPostgresPersistence'
+```
+
+The synthetic simple test workflow fixture gives 480 seconds of overlap and eight simulated rounded minutes. The rounding fixture gives 29 seconds of overlap and zero rounded minutes. Twelve 42-second installs total 504 seconds, or 35% of 1,440 job seconds. The API walkthrough and Chromium checks at 1440 and 390 pixels used fixtures. The browser checks covered simple, manual-only and older unverified replay, known, unknown and mixed costs, empty and legacy API responses, revoked access, and both disabled and default UI builds. The read-only viewer was exercised with zero credits and no writes.
+
+Older saved results need a fresh scan. Unsafe or unverified evidence and incomplete job history require manual review. Unknown runner rates remain unknown. Live customer data and realized savings remain unverified.
+
+On 1 January 2027, the original four regression cases, `make test` with race detection, four setup tests, `make vet`, `make build`, web lint and the production web build passed with disposable PostgreSQL. The pilot is fixture-validated.
+
+```sh
+make test
+make vet
+make build
+npm --prefix web run lint
+make web-build
+```
+
+Set `NEXT_PUBLIC_TRIMCI_RUN_EVIDENCE=0` at build time to hide the run evidence UI. Rebuild without it to restore the default.

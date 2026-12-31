@@ -543,12 +543,7 @@ func (s *Server) importInvestigationBilling(w http.ResponseWriter, r *http.Reque
 		teamError(w, teams.ErrInvalid)
 		return
 	}
-	days := map[string]float64{}
-	for _, j := range in.Jobs {
-		if !j.IsForkPR && !j.StartedAt.IsZero() {
-			days[j.StartedAt.UTC().Format("2006-01-02")] += j.EstimatedCostUSD
-		}
-	}
+	days := completeBillingDays(in.Jobs)
 	matched := map[string]bool{}
 	imported := map[string]bool{}
 	b := billingSummary{ImportedAt: time.Now().UTC().Format(time.RFC3339)}
@@ -601,7 +596,7 @@ func (s *Server) importInvestigationBilling(w http.ResponseWriter, r *http.Reque
 	b.MatchedDays = len(matched)
 	b.ImportedDays = len(imported)
 	if b.MatchedDays == 0 {
-		writeJSON(w, 400, map[string]string{"message": "No Actions usage days for this repository match recorded job days. Import a report covering the same dates."})
+		writeJSON(w, 400, map[string]string{"message": "No fully priced Actions usage days for this repository match recorded job days. Import a report covering the same dates and configure missing runner rates."})
 		return
 	}
 	if e = s.reviewUpdate(r.Context(), a.ID, id, func(v *reviewRecord) error { v.Billing = &b; return nil }); e != nil {
@@ -609,6 +604,27 @@ func (s *Server) importInvestigationBilling(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, 200, map[string]any{"billing": b})
+}
+
+// Exclude an entire day if any recorded non-fork job has an unknown rate.
+func completeBillingDays(jobs []domain.WorkflowJob) map[string]float64 {
+	days := map[string]float64{}
+	incomplete := map[string]bool{}
+	for _, j := range jobs {
+		if j.IsForkPR || j.StartedAt.IsZero() {
+			continue
+		}
+		day := j.StartedAt.UTC().Format(time.DateOnly)
+		if !j.RateKnown {
+			incomplete[day] = true
+			continue
+		}
+		days[day] += j.EstimatedCostUSD
+	}
+	for day := range incomplete {
+		delete(days, day)
+	}
+	return days
 }
 func finiteNonnegative(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 }
 

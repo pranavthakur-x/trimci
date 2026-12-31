@@ -5,12 +5,15 @@ import "time"
 // ConcurrencyReplay describes observed overlapping work and an optional
 // immediate-stop simulation. No monthly extrapolation is made from this sample.
 type ConcurrencyReplay struct {
-	EligibleRuns   int       `json:"eligible_runs"`
-	Overlaps       int       `json:"overlaps"`
-	Seconds        int       `json:"seconds"`
-	RoundedMinutes *int      `json:"rounded_minutes,omitempty"`
-	ReviewReason   string    `json:"review_reason,omitempty"`
-	Pairs          []Overlap `json:"pairs,omitempty"`
+	// ObservedJobNames is transient input to the safety review; it is never persisted or exposed.
+	ObservedJobNames []string  `json:"-"`
+	HistoryChecked   bool      `json:"history_checked,omitempty"`
+	EligibleRuns     int       `json:"eligible_runs"`
+	Overlaps         int       `json:"overlaps"`
+	Seconds          int       `json:"seconds"`
+	RoundedMinutes   *int      `json:"rounded_minutes,omitempty"`
+	ReviewReason     string    `json:"review_reason,omitempty"`
+	Pairs            []Overlap `json:"pairs,omitempty"`
 }
 
 type Overlap struct {
