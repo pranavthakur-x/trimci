@@ -134,58 +134,82 @@ func (o *Orchestrator) RecomputeRealizedSavings(ctx context.Context, repoID int6
 	return nil
 }
 
-// SetReviewer enables optional read-only model inspection at startup. Repositories must also opt in.
-func (o *Orchestrator) SetReviewer(client assist.Client) { o.reviewer = client }
+// SetReviewer enables or updates optional read-only model inspection dynamically. Repositories must also opt in.
+func (o *Orchestrator) SetReviewer(client assist.Client) {
+	o.reviewerMu.Lock()
+	o.reviewer = client
+	o.reviewerMu.Unlock()
+}
+
+func (o *Orchestrator) currentReviewer() assist.Client {
+	o.reviewerMu.RLock()
+	c := o.reviewer
+	o.reviewerMu.RUnlock()
+	return c
+}
 
 // HandleWorkflowCostCheck combines all workflow changes into a single advisory comment.
 func (o *Orchestrator) HandleWorkflowCostCheck(ctx context.Context, repoID int64, prNumber int, baseRef, headRef string) error {
+	_, err := o.HandleWorkflowCostCheckResult(ctx, repoID, prNumber, baseRef, headRef, nil)
+	return err
+}
+
+// HandleWorkflowCostCheckResult calls beforeWork only for an eligible workflow change.
+func (o *Orchestrator) HandleWorkflowCostCheckResult(ctx context.Context, repoID int64, prNumber int, baseRef, headRef string, beforeWork func() error) (bool, error) {
 	if o.store == nil || o.gh == nil {
-		return nil
+		return false, nil
 	}
 	repo, err := o.store.GetRepository(ctx, repoID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !repo.IsEnabled || repo.Config.Mode == domain.ModeReadOnly || !repo.Config.EnablePRCostGuardrail || headRef == "" {
-		return nil
+		return false, nil
 	}
 	parts := strings.SplitN(repo.FullName, "/", 2)
 	if len(parts) != 2 {
-		return nil
+		return false, nil
 	}
 	files, err := o.gh.ListPullRequestFiles(ctx, repo.InstallationID, parts[0], parts[1], prNumber)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if baseRef == "" {
 		baseRef = repo.DefaultBranch
 	}
 	var sections []string
 	aiBudget := 3
+	reserved := false
 	for _, path := range files {
 		if !strings.HasPrefix(path, ".github/workflows/") || (!strings.HasSuffix(path, ".yml") && !strings.HasSuffix(path, ".yaml")) || repo.Config.IsWorkflowIgnored(path) {
 			continue
 		}
 		before, bErr := o.gh.FetchFileAtRef(ctx, repo.InstallationID, parts[0], parts[1], path, baseRef)
 		if bErr != nil && !apperr.IsCode(bErr, apperr.CodeNotFound) {
-			return bErr
+			return false, bErr
 		}
 		after, aErr := o.gh.FetchFileAtRef(ctx, repo.InstallationID, parts[0], parts[1], path, headRef)
 		if aErr != nil {
 			if apperr.IsCode(aErr, apperr.CodeNotFound) {
 				continue
 			}
-			return aErr
+			return false, aErr
 		}
 		if len(after) == 0 {
 			continue
+		}
+		if !reserved && beforeWork != nil {
+			if e := beforeWork(); e != nil {
+				return false, e
+			}
+			reserved = true
 		}
 		rep, gErr := firewall.EvaluateWorkflowPRDiff(ctx, repo, path, before, after, 150)
 		if gErr != nil {
 			continue
 		}
 		comment := rep.MarkdownComment
-		if aiBudget > 0 && repo.Config.EnableAIReview && o.reviewer.Enabled() && len(guard.ScanHardcodedSecrets(after)) == 0 && len(guard.ScanHardcodedSecrets(before)) == 0 {
+		if aiBudget > 0 && repo.Config.EnableAIReview && o.currentReviewer().Enabled() && len(guard.ScanHardcodedSecrets(after)) == 0 && len(guard.ScanHardcodedSecrets(before)) == 0 {
 			aiBudget--
 			review := o.reviewChange(ctx, path, before, after)
 			if review != "" {
@@ -197,9 +221,9 @@ func (o *Orchestrator) HandleWorkflowCostCheck(ctx context.Context, repoID int64
 		}
 	}
 	if len(sections) == 0 {
-		return nil
+		return false, nil
 	}
-	return o.gh.CreatePRComment(ctx, repo.InstallationID, parts[0], parts[1], prNumber, guard.ScrubSecretsAndPII(strings.Join(sections, "\n\n")))
+	return true, o.gh.CreatePRComment(ctx, repo.InstallationID, parts[0], parts[1], prNumber, guard.ScrubSecretsAndPII(strings.Join(sections, "\n\n")))
 }
 
 func (o *Orchestrator) reviewChange(ctx context.Context, path string, before, after []byte) string {
@@ -214,7 +238,7 @@ func (o *Orchestrator) reviewChange(ctx context.Context, path string, before, af
 			return ""
 		}
 	}
-	result, err := o.reviewer.ReviewWorkflow(ctx, pw, original, nil)
+	result, err := o.currentReviewer().ReviewWorkflow(ctx, pw, original, nil)
 	if err != nil || len(result.Notes) == 0 {
 		return ""
 	}

@@ -11,9 +11,10 @@
 }
 .landing :focus-visible {outline:3px solid #327fd8; outline-offset:4px}
 .landing :is(section,footer) {scroll-margin-top:30px}
-.alpine {height:clamp(575px,45.6vw,820px); position:relative;isolation:isolate; background:linear-gradient(#f4fbff,var(--air) 32%,#cdeaff)}
-.scenery {position:absolute;z-index:-1;inset:auto 0 0;height:min(100%,38vw);background:url('/alpine.webp') center bottom / 100% 100% no-repeat;mask-image:linear-gradient(to bottom,transparent,black 23%);}
+.alpine {min-height:clamp(540px,42vw,680px); display:flex; flex-direction:column; padding-bottom:clamp(165px,14vw,235px); position:relative;isolation:isolate; background:linear-gradient(#f4fbff,var(--air) 32%,#cdeaff)}
+.scenery {position:absolute;z-index:-1;inset:auto 0 0;height:clamp(220px,21vw,390px);background:url('/alpine.webp') center bottom / cover no-repeat;mask-image:linear-gradient(to bottom,transparent 0%,black 28%);pointer-events:none;}
 .mast,.mastnav,.mast-actions,.site-btn,.hero-links,.site-footer,.site-footer>a,.nav-toggle {display:flex;align-items:center}
+.mast-actions {gap:10px}
 .mast,.site-footer {width:min(1192px,100% - 104px);margin:0 auto}
 .mast {height:88px;justify-content:space-between;position:relative;z-index:2}
 .mastnav {gap:34px;font-size:14px;font-weight:520;letter-spacing:-.016em}
@@ -114,15 +115,15 @@
   .mastnav{gap:22px}
   .hero-copy {margin-top:43px}
   .plan-list>div {padding:22px}
-  .scenery {height:410px}
+  .scenery {height:clamp(210px,24vw,330px)}
 }
 @media(max-width:865px){
   .mast {height:74px}
   .mastnav {display:none}
   .mastnav.expanded {display:flex;position:absolute;right:0;top:66px;width:230px;padding:20px 25px;flex-direction:column;background:white;align-items:stretch;box-shadow:0 15px 45px #10233825;border:1px solid var(--edge);border-radius:15px;}
   .nav-toggle {display:flex;padding:8px;margin-right:-6px}
-  .mast-actions {gap:10px}
-  .alpine {height:540px}
+  .mast-actions {gap:8px}
+  .alpine {min-height:510px;padding-bottom:170px}
   .hero-copy h1 {font-size:7.3vw}
   .hero-copy>p {max-width:460px}
   .example-frame {width:calc(100% - 40px);padding:5px;border-radius:21px}
@@ -143,8 +144,8 @@
   .mast .wordmark {font-size:21px;gap:5px}
   .mast .wordmark svg {width:28px}
   .site-btn.small {height:36px;font-size:12px;gap:4px;padding:0 10px}
-  .alpine {height:580px}
-  .scenery {height:285px;background-size:max(580px,100%) 100%;background-position:35% bottom;mask-image:linear-gradient(transparent,black 26%)}
+  .alpine {min-height:520px;padding-bottom:175px}
+  .scenery {height:230px;background-size:cover;background-position:35% bottom;mask-image:linear-gradient(transparent,black 28%)}
   .hero-copy {margin-top:30px;padding-inline:16px}
   .hero-copy h1 {font-size:clamp(48px,12.5vw,66px);line-height:1.01}
   .hero-copy h1 span {display:block;margin-top:2px}
@@ -176,4 +177,27 @@
   .hero-links a {padding:0 10px;font-size:12px}
   .hero-links a:first-child svg {display:none}
   .sample-file {font-size:11px;gap:4px}
+}
+.plan-list { grid-template-columns: minmax(0, 1fr); margin-top: 34px; }
+.plan-list > .plan-credit-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 24px 40px;
+  max-width: none;
+  padding: 32px 36px;
+  border-radius: 18px;
+  border: 1px solid #1e45621c;
+  box-shadow: 0 8px 24px -8px #142b3c0f;
+}
+.plan-credit-copy { display: flex; flex-direction: column; gap: 10px; }
+.plan-list > .plan-credit-card p { margin: 0; padding: 0; max-width: 66ch; line-height: 1.62; }
+.plan-list > .plan-credit-card a { width: auto; height: 46px; padding: 0 22px; margin: 0; }
+@media (max-width: 760px) {
+  .plan-list > .plan-credit-card {
+    grid-template-columns: 1fr;
+    align-items: flex-start;
+    padding: 24px 22px;
+    gap: 20px;
+  }
 }

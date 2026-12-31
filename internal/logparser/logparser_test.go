@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -119,5 +120,38 @@ func TestLogParser_HostileEdgeCasesAndZipBombDefenses(t *testing.T) {
 
 	if _, err := logparser.ParseZipArchive(ctx, bombBuf.Bytes(), logparser.LogContext{}); !apperr.IsCode(err, apperr.CodeStreamLimitExceeded) {
 		t.Fatalf("ZIP BOMB ESCAPED: expected CodeStreamLimitExceeded, got %v", err)
+	}
+}
+
+func TestSanitizedFailureSignals(t *testing.T) {
+	raw := "2026-01-01T00:00:00Z --- FAIL: TestWidget/subcase (0.01s)\n2026-01-01T00:00:00Z widget_test.go:42: secret value must not be retained\n2026-01-01T00:00:00Z FAILED tests/test_api.py::test_result - sensitive data\n2026-01-01T00:00:00Z Cache restored from key: secret-key\n"
+	result, err := logparser.ParseRawLogStream(context.Background(), strings.NewReader(raw), logparser.LogContext{})
+	if err != nil || len(result.Signals) != 3 || result.Signals[0].Test != "TestWidget/subcase" || result.Signals[0].Line != 42 || result.Signals[1].Test != "tests/test_api.py::test_result" || !result.Signals[2].CacheHit {
+		t.Fatalf("signals=%+v error=%v", result.Signals, err)
+	}
+}
+
+func TestZipPropagatesBoundedStructuredSignals(t *testing.T) {
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	for i := 0; i < 25; i++ {
+		f, err := z.Create(fmt.Sprintf("test/%d_step.txt", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(f, "--- FAIL: TestCase%d (0.01s)\n", i)
+	}
+	_ = z.Close()
+	result, err := logparser.ParseZipArchive(context.Background(), b.Bytes(), logparser.LogContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Signals) != 20 {
+		t.Fatalf("want 20 bounded signals, got %d", len(result.Signals))
+	}
+	for _, signal := range result.Signals {
+		if signal.Category != "test_failure" || !strings.HasPrefix(signal.Test, "TestCase") {
+			t.Fatalf("unexpected signal: %+v", signal)
+		}
 	}
 }

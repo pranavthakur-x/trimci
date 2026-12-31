@@ -19,7 +19,7 @@ import (
 
 var (
 	ghaExprPlaceholderRE = regexp.MustCompile(`\$\{\{.*?\}\}`)
-	untrustedInputExprRE = regexp.MustCompile(`\$\{\{\s*github\.(?:head_ref|event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|comment\.body|review\.body|commits\[[^\]]+\]\.message))`)
+	untrustedInputExprRE = regexp.MustCompile(`(?i)\$\{\{[^}]*?\bgithub\.(?:head_ref|event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|pull_request\.head\.ref|head_commit\.message|comment\.body|review\.body|commits\[[^\]]+\]\.message))`)
 )
 
 // ShellCommand represents a parsed command invocation extracted from a `run:` block via mvdan.cc/sh/v3/syntax.
@@ -33,6 +33,7 @@ type ShellCommand struct {
 type SecurityFinding struct {
 	Rule   string
 	JobID  string
+	Line   int
 	Detail string
 }
 
@@ -91,10 +92,32 @@ func ParseWorkflow(ctx context.Context, path string, raw []byte) (pw *ParsedWork
 		SyntaxErrors:        parseErrs,
 		LintErrors:          lintErrs,
 		YAMLFile:            yamlFile,
-		JobShellCommands:    make(map[string][][]ShellCommand, len(wf.Jobs)),
 		HasAnchorsOrAliases: detectAnchorsOrAliases(yamlFile),
 	}
 
+	pw.parseShellSteps()
+	span.AddAttr(slog.Int("jobs", len(wf.Jobs)), slog.Int("lint_errors", len(lintErrs)))
+	return pw, nil
+}
+
+// ParseSignals reads typed jobs and shell operations for static overviews.
+// Skip the full patch linter and comment AST when there is no edit to verify.
+func ParseSignals(path string, raw []byte) *ParsedWorkflow {
+	if len(raw) == 0 || len(raw) > 2<<20 {
+		return nil
+	}
+	wf, errs := actionlint.Parse(raw)
+	if wf == nil || len(errs) != 0 || len(wf.Jobs) == 0 {
+		return nil
+	}
+	pw := &ParsedWorkflow{Path: path, Workflow: wf}
+	pw.parseShellSteps()
+	return pw
+}
+
+func (pw *ParsedWorkflow) parseShellSteps() {
+	wf := pw.Workflow
+	pw.JobShellCommands = make(map[string][][]ShellCommand, len(wf.Jobs))
 	for jobID, job := range wf.Jobs {
 		if job == nil {
 			continue
@@ -119,8 +142,6 @@ func ParseWorkflow(ctx context.Context, path string, raw []byte) (pw *ParsedWork
 		pw.JobShellCommands[jobID] = stepCmds
 	}
 
-	span.AddAttr(slog.Int("jobs", len(wf.Jobs)), slog.Int("lint_errors", len(lintErrs)))
-	return pw, nil
 }
 
 func isPosixShell(shell string) bool {
@@ -253,18 +274,25 @@ func ScanSecurityFindings(pw *ParsedWorkflow) []SecurityFinding {
 		if job == nil {
 			continue
 		}
+		if PermissionLevel(job.Permissions) == "write-all" {
+			out = append(out, SecurityFinding{Rule: "SEC_WRITE_ALL_PERMISSIONS", JobID: jobID, Detail: "job-level permissions: write-all"})
+		}
 		for _, step := range job.Steps {
 			if step == nil || step.Exec == nil {
 				continue
 			}
+			line := 0
+			if step.Pos != nil {
+				line = step.Pos.Line
+			}
 			switch ex := step.Exec.(type) {
 			case *actionlint.ExecAction:
-				if hasPRT && ex.Uses != nil && strings.HasPrefix(strings.ToLower(ex.Uses.Value), "actions/checkout") {
+				if hasPRT && ex.Uses != nil && strings.HasPrefix(strings.ToLower(ex.Uses.Value), "actions/checkout@") {
 					if refIn, ok := ex.Inputs["ref"]; ok && refIn != nil && refIn.Value != nil {
 						valLower := strings.ToLower(refIn.Value.Value)
 						if strings.Contains(valLower, "pull_request.head") || strings.Contains(valLower, "github.head_ref") {
 							out = append(out, SecurityFinding{
-								Rule:   "SEC_PRT_UNTRUSTED_CHECKOUT",
+								Rule: "SEC_PRT_UNTRUSTED_CHECKOUT", Line: line,
 								JobID:  jobID,
 								Detail: "checkout of untrusted PR head inside pull_request_target",
 							})
@@ -274,7 +302,7 @@ func ScanSecurityFindings(pw *ParsedWorkflow) []SecurityFinding {
 			case *actionlint.ExecRun:
 				if ex.Run != nil && untrustedInputExprRE.MatchString(ex.Run.Value) {
 					out = append(out, SecurityFinding{
-						Rule:   "SEC_TEMPLATE_INJECTION",
+						Rule: "SEC_TEMPLATE_INJECTION", Line: line,
 						JobID:  jobID,
 						Detail: "untrusted github.event/head_ref expression interpolated directly in run script",
 					})

@@ -10,14 +10,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/trimci/trimci/internal/apperr"
-	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/ghapp"
 	"github.com/trimci/trimci/internal/guard"
+	"github.com/trimci/trimci/internal/teams"
 )
 
 var (
@@ -34,6 +35,8 @@ const (
 )
 
 type sessionUser struct {
+	GitHubID  int64    `json:"github_id"`
+	Emails    []string `json:"emails,omitempty"`
 	SID       string   `json:"sid,omitempty"`
 	Login     string   `json:"login"`
 	AvatarURL string   `json:"avatar_url,omitempty"`
@@ -48,14 +51,15 @@ type storedUserToken struct {
 }
 
 type dynamicAuthConfig struct {
-	clientID      string
-	clientSecret  string
-	webhookSecret string
-	sessionSecret string
-	appID         int64
-	appSlug       string
-	appHTMLURL    string
-	selectedRepos []SelectedRepoEntry
+	clientID       string
+	clientSecret   string
+	webhookSecret  string
+	sessionSecret  string
+	appID          int64
+	appSlug        string
+	appHTMLURL     string
+	selectedRepos  []SelectedRepoEntry
+	appReloadStamp string
 }
 
 func randomHex(nBytes int) string {
@@ -79,8 +83,46 @@ func (s *Server) githubAPIBase() string {
 }
 
 func (s *Server) billingConfigured() bool {
-	return strings.TrimSpace(s.cfg.StripeSecretKey) != "" &&
-		(strings.TrimSpace(s.cfg.StripePricePro) != "" || strings.TrimSpace(s.cfg.StripePriceTeam) != "")
+	return strings.TrimSpace(s.cfg.StripeSecretKey) != "" && strings.TrimSpace(s.cfg.StripePriceCredits) != "" && strings.TrimSpace(s.cfg.StripeWebhookSecret) != ""
+}
+
+// loadLocalOAuthIfMissing only enables previously unconfigured local OAuth.
+// Existing live credentials and the GitHub gateway are never reconfigured.
+func (s *Server) loadLocalOAuthIfMissing() {
+	s.authMu.RLock()
+	missing := s.authState.clientID == "" && s.authState.clientSecret == ""
+	s.authMu.RUnlock()
+	if !missing || strings.TrimSpace(s.cfg.AppConfigPath) == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.cfg.AppConfigPath)
+	if err != nil || len(raw) > 64*1024 {
+		return
+	}
+	var local struct {
+		ClientID      string `json:"client_id"`
+		ClientSecret  string `json:"client_secret"`
+		SessionSecret string `json:"session_secret"`
+	}
+	if json.Unmarshal(raw, &local) != nil {
+		return
+	}
+	local.ClientID = strings.TrimSpace(local.ClientID)
+	local.ClientSecret = strings.TrimSpace(local.ClientSecret)
+	local.SessionSecret = strings.TrimSpace(local.SessionSecret)
+	if local.ClientID == "" || local.ClientSecret == "" || local.SessionSecret == "" {
+		return
+	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if s.authState.clientID != "" || s.authState.clientSecret != "" {
+		return
+	}
+	s.authState.clientID = local.ClientID
+	s.authState.clientSecret = local.ClientSecret
+	if s.authState.sessionSecret == "" {
+		s.authState.sessionSecret = local.SessionSecret
+	}
 }
 
 func (s *Server) oauthEnabled() bool {
@@ -90,16 +132,21 @@ func (s *Server) oauthEnabled() bool {
 }
 
 func (s *Server) githubAppConfigured() bool {
+	if gw, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); ok {
+		return gw != nil && gw.AppConfigured()
+	}
+	return s.cfg.GitHub != nil
+}
+
+// App OAuth tokens can list user installations independently of server signing readiness.
+func (s *Server) githubAppLogin() bool {
 	s.authMu.RLock()
-	appID := s.authState.appID
+	id := s.authState.clientID
 	s.authMu.RUnlock()
-	if appID > 0 {
-		return true
+	if strings.HasPrefix(id, "Ov") {
+		return false
 	}
-	if liveGW, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); ok && liveGW != nil {
-		return liveGW.AppConfigured()
-	}
-	return false
+	return strings.HasPrefix(id, "Iv") || s.githubAppConfigured()
 }
 
 func (s *Server) webhookSecret() string {
@@ -116,9 +163,7 @@ func (s *Server) sessionSecret() []byte {
 	if secret != "" {
 		return []byte(secret)
 	}
-	if !oauth {
-		return []byte("trimci-local-dev-session")
-	}
+	_ = oauth
 	return nil
 }
 
@@ -222,6 +267,9 @@ func (s *Server) currentUser(r *http.Request) (sessionUser, bool) {
 	if json.Unmarshal(raw, &user) != nil || user.Login == "" || time.Now().Unix() > user.Exp {
 		return sessionUser{}, false
 	}
+	if user.GitHubID <= 0 || s.userTokenForSession(user) == "" {
+		return sessionUser{}, false
+	}
 	return user, true
 }
 
@@ -243,11 +291,9 @@ func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, user sessi
 }
 
 func (s *Server) requireUser(w http.ResponseWriter, r *http.Request) (sessionUser, bool) {
-	if !s.oauthEnabled() {
-		return sessionUser{}, true
-	}
+
 	user, ok := s.currentUser(r)
-	if !ok {
+	if !ok || user.GitHubID <= 0 || s.userTokenForSession(user) == "" {
 		writeAppError(w, apperr.New(apperr.CodeUnauthorized, "web.requireUser", "sign in with GitHub to continue"))
 		return sessionUser{}, false
 	}
@@ -274,6 +320,7 @@ func (s *Server) canSeeOwner(user sessionUser, fullName string) bool {
 }
 
 func (s *Server) handleAuthGitHub(w http.ResponseWriter, r *http.Request) {
+	s.loadLocalOAuthIfMissing()
 	if !s.oauthEnabled() {
 		if strings.TrimSpace(s.cfg.AppConfigPath) != "" {
 			http.Redirect(w, r, "/login?connect=1", http.StatusFound)
@@ -315,7 +362,7 @@ func (s *Server) handleAuthGitHub(w http.ResponseWriter, r *http.Request) {
 	q.Set("client_id", clientID)
 	// GitHub Apps (AppID > 0 or Iv* client ID) use fine-grained App permissions without OAuth scopes.
 	if appID == 0 && !strings.HasPrefix(clientID, "Iv") {
-		q.Set("scope", "read:org,repo")
+		q.Set("scope", "user:email")
 	}
 	q.Set("redirect_uri", s.externalBaseURL(r)+"/auth/github/callback")
 	q.Set("state", state)
@@ -364,18 +411,10 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	login, avatarURL, orgs, installations, err := fetchGitHubIdentity(r, s.githubAPIBase(), token)
+	id, login, avatarURL, orgs, installations, err := fetchGitHubIdentity(r, s.githubAPIBase(), token)
 	if err != nil {
 		writeAppError(w, err)
 		return
-	}
-
-	st := s.activeStore()
-	for _, inst := range installations {
-		_ = ghapp.EnsureOrgAndInstallation(r.Context(), st, inst.ID, inst.AccountID, inst.AccountLogin, domain.ModeReadOnly)
-		if !s.billingConfigured() {
-			_ = st.UpdateOrganizationPlan(r.Context(), "", inst.AccountLogin, domain.PlanTeam)
-		}
 	}
 
 	intent := ""
@@ -385,13 +424,14 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: oauthStateCookie, Path: "/", HttpOnly: true, MaxAge: -1})
 	http.SetCookie(w, &http.Cookie{Name: oauthIntentCookie, Path: "/", HttpOnly: true, MaxAge: -1})
 
+	emails := fetchVerifiedEmails(r, s.githubAPIBase(), token)
 	sid := randomHex(16)
 	s.saveUserToken(sid, login, token)
-	user := sessionUser{SID: sid, Login: login, AvatarURL: avatarURL, Orgs: orgs}
+	user := sessionUser{SID: sid, Login: login, AvatarURL: avatarURL, Orgs: orgs, GitHubID: id, Emails: emails}
 	s.writeSession(w, r, user)
 
 	slug := s.resolveGitHubAppSlug(r.Context())
-	if setupAction == "" && slug != "" && len(installations) == 0 {
+	if setupAction == "" && intent == "install" && slug != "" && len(installations) == 0 {
 		installState := randomHex(16)
 		http.SetCookie(w, &http.Cookie{
 			Name:     oauthStateCookie,
@@ -406,93 +446,65 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if setupAction != "" || intent == "install" || intent == "select" || !s.userHasEnabledRepos(r.Context(), user) {
+	if setupAction != "" || intent == "install" || intent == "select" {
 		http.Redirect(w, r, "/app?select_repos=1", http.StatusFound)
 		return
 	}
 	http.Redirect(w, r, "/app", http.StatusFound)
 }
 
-func (s *Server) handleAuthDevLogin(w http.ResponseWriter, r *http.Request) {
-	if s.oauthEnabled() {
-		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAuthDevLogin", "local dev sign-in is disabled when GitHub OAuth is configured"))
-		return
-	}
-	if !guard.VerifySameOriginBrowserPOST(r) {
-		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAuthDevLogin", "cross-origin POST rejected"))
-		return
-	}
-	var req struct {
-		Login string `json:"login"`
-		Org   string `json:"org"`
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
-	if err != nil {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "could not read request body"))
-		return
-	}
-	if len(strings.TrimSpace(string(raw))) > 0 && json.Unmarshal(raw, &req) != nil {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "invalid JSON payload"))
-		return
-	}
-	login := strings.TrimSpace(strings.TrimPrefix(req.Login, "@"))
-	if login == "" {
-		login = "local-dev"
-	}
-	if !reValidGitHubHandle.MatchString(login) {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "enter a valid GitHub username (letters, numbers, hyphens)"))
-		return
-	}
-	orgs := []string{login}
-	if org := strings.TrimSpace(strings.TrimPrefix(req.Org, "@")); org != "" {
-		if !reValidGitHubHandle.MatchString(org) {
-			writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAuthDevLogin", "enter a valid GitHub organization name"))
-			return
-		}
-		if !strings.EqualFold(org, login) {
-			orgs = append(orgs, org)
-		}
-	} else {
-		orgs = append(orgs, "acme-cloud")
-	}
-
-	user := sessionUser{Login: login, Orgs: orgs}
-	s.writeSession(w, r, user)
-	writeJSON(w, http.StatusOK, s.sessionPayload(r, user, true))
-}
-
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if !guard.VerifySameOriginBrowserPOST(r) {
+		teamError(w, teams.ErrForbidden)
+		return
+	}
 	if user, ok := s.currentUser(r); ok {
 		s.deleteUserToken(user.SID)
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
-	http.Redirect(w, r, "/login", http.StatusFound)
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
 func (s *Server) sessionPayload(r *http.Request, user sessionUser, signedIn bool) map[string]any {
 	slug := s.resolveGitHubAppSlug(r.Context())
 	installURL := ""
-	if slug != "" || s.githubAppConfigured() {
+	if slug != "" {
 		installURL = "/auth/github/install"
 	}
-	return map[string]any{
-		"oauth_required":        s.oauthEnabled(),
+	aiClient := s.assistClient()
+	payload := map[string]any{
+		"oauth_required":        true,
+		"github_configured":     s.oauthEnabled(),
 		"github_app_configured": s.githubAppConfigured(),
+		"github_app_login":      s.githubAppLogin(),
 		"github_app_slug":       slug,
 		"github_install_url":    installURL,
-		"manifest_flow_enabled": !s.oauthEnabled(),
-		"dev_login_enabled":     !s.oauthEnabled(),
-		"ai_configured":         s.assistClient().Enabled(),
+		"manifest_flow_enabled": false,
+		"dev_login_enabled":     false,
+		"ai_configured":         aiClient.Enabled(),
 		"signed_in":             signedIn,
 		"login":                 user.Login,
 		"avatar_url":            user.AvatarURL,
 		"orgs":                  user.Orgs,
 		"billing_configured":    s.billingConfigured(),
+		"credit_pack_size":      creditPackSize(),
 	}
+	if signedIn && aiClient.Enabled() {
+		payload["ai_model"] = aiClient.EffectiveModel()
+	}
+	for k, v := range s.teamSession(r) {
+		payload[k] = v
+	}
+	return payload
 }
 
 func (s *Server) handleAPISession(w http.ResponseWriter, r *http.Request) {
+	s.loadLocalOAuthIfMissing()
 	user, ok := s.currentUser(r)
+	ok = ok && user.GitHubID > 0 && s.userTokenForSession(user) != ""
+	if ok {
+		s.reloadLocalAppIfMissing()
+	}
 	writeJSON(w, http.StatusOK, s.sessionPayload(r, user, ok))
 }
 
@@ -523,14 +535,18 @@ func exchangeGitHubCode(r *http.Request, webBase, clientID, clientSecret, code s
 	return out.AccessToken, nil
 }
 
-func fetchGitHubIdentity(r *http.Request, apiBase, token string) (string, string, []string, []ghapp.AppInstallationInfo, error) {
+func fetchGitHubIdentity(r *http.Request, apiBase, token string) (int64, string, string, []string, []ghapp.AppInstallationInfo, error) {
 	userObj, err := githubAPIObject(r, token, apiBase+"/user")
 	if err != nil {
-		return "", "", nil, nil, err
+		return 0, "", "", nil, nil, err
 	}
 	login, _ := userObj["login"].(string)
 	if login == "" {
-		return "", "", nil, nil, apperr.New(apperr.CodeUnauthorized, "web.fetchGitHubIdentity", "GitHub user login missing")
+		return 0, "", "", nil, nil, apperr.New(apperr.CodeUnauthorized, "web.fetchGitHubIdentity", "GitHub user login missing")
+	}
+	idFloat, validID := userObj["id"].(float64)
+	if !validID || idFloat <= 0 || idFloat != float64(int64(idFloat)) {
+		return 0, "", "", nil, nil, apperr.New(apperr.CodeUnauthorized, "web.fetchGitHubIdentity", "GitHub user ID missing")
 	}
 	avatarURL, _ := userObj["avatar_url"].(string)
 
@@ -570,7 +586,7 @@ func fetchGitHubIdentity(r *http.Request, apiBase, token string) (string, string
 			}
 		}
 	}
-	return login, avatarURL, orgs, installations, nil
+	return int64(idFloat), login, avatarURL, orgs, installations, nil
 }
 
 func managedOrganizations(raw []byte) []string {
@@ -615,4 +631,36 @@ func githubAPIObject(r *http.Request, token, endpoint string) (map[string]any, e
 		return nil, apperr.New(apperr.CodeUnauthorized, "web.githubAPIObject", "GitHub user lookup failed")
 	}
 	return obj, nil
+}
+
+func fetchVerifiedEmails(r *http.Request, base, token string) []string {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, base+"/user/emails?per_page=100", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "TrimCI-Autopilot/1.0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var entries []struct {
+		Email    string `json:"email"`
+		Verified bool   `json:"verified"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&entries) != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.Verified && e.Email != "" {
+			out = append(out, e.Email)
+		}
+	}
+	return out
 }

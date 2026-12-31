@@ -70,13 +70,14 @@ type Repository struct {
 
 // WorkflowFile represents a single `.github/workflows/*.yml` file in a repository.
 type WorkflowFile struct {
-	ID               string    `json:"id"`
-	RepoID           int64     `json:"repo_id"`
-	Path             string    `json:"path"`
-	GitHubWorkflowID int64     `json:"github_workflow_id"`
-	ContentSHA       string    `json:"content_sha"`
-	RawYAML          []byte    `json:"-"`
-	LastSyncedAt     time.Time `json:"last_synced_at"`
+	ActionLocks      map[string]string `json:"-"` // Directly referenced actions can be resolved by a workflow-specific actions.lock entry.
+	ID               string            `json:"id"`
+	RepoID           int64             `json:"repo_id"`
+	Path             string            `json:"path"`
+	GitHubWorkflowID int64             `json:"github_workflow_id"`
+	ContentSHA       string            `json:"content_sha"`
+	RawYAML          []byte            `json:"-"`
+	LastSyncedAt     time.Time         `json:"last_synced_at"`
 }
 
 // WorkflowRun represents a macro-level GitHub Actions workflow execution (`workflow_run`).
@@ -117,6 +118,14 @@ type JobStep struct {
 	DurationSeconds int    `json:"duration_seconds"`
 }
 
+// LogSignals holds sanitized evidence extracted from CI logs; raw log text is never stored.
+type LogSignals struct {
+	Category string `json:"category"`
+	Test     string `json:"test"`
+	Line     int    `json:"line"`
+	CacheHit bool   `json:"cache_hit"`
+}
+
 // WorkflowJob represents an executed runner job (`workflow_job`) with normalized billing metrics.
 type WorkflowJob struct {
 	ID               int64         `json:"id"`
@@ -138,6 +147,7 @@ type WorkflowJob struct {
 	BilledMinutes    int           `json:"billed_minutes"`
 	RatePerMinUSD    float64       `json:"rate_per_min_usd"`
 	EstimatedCostUSD float64       `json:"estimated_cost_usd"`
+	Signals          []LogSignals  `json:"signals,omitempty"`
 	Steps            []JobStep     `json:"steps,omitempty"`
 	Probe            *ProbeMetrics `json:"probe_metrics,omitempty"`
 	StartedAt        time.Time     `json:"started_at"`
@@ -190,15 +200,16 @@ func (s CacheSnapshot) AboveSixGBHeadroomThreshold() bool {
 
 // Evidence provides concrete historical audit proof linked directly in TrimCI PRs.
 type Evidence struct {
-	ObservationDays     int     `json:"observation_days"`
-	SampledRunsCount    int     `json:"sampled_runs_count"`
-	EvidenceRunIDs      []int64 `json:"evidence_run_ids"`
-	CacheHitRatePct     float64 `json:"cache_hit_rate_pct,omitempty"`
-	SupersededRunsCount int     `json:"superseded_runs_count,omitempty"`
-	DuplicateRunsCount  int     `json:"duplicate_runs_count,omitempty"`
-	DocsOnlyRunsCount   int     `json:"docs_only_runs_count,omitempty"`
-	BaselineP50Seconds  int     `json:"baseline_p50_seconds,omitempty"`
-	Summary             string  `json:"summary"`
+	Replay              *ConcurrencyReplay `json:"replay,omitempty"`
+	ObservationDays     int                `json:"observation_days"`
+	SampledRunsCount    int                `json:"sampled_runs_count"`
+	EvidenceRunIDs      []int64            `json:"evidence_run_ids"`
+	CacheHitRatePct     float64            `json:"cache_hit_rate_pct,omitempty"`
+	SupersededRunsCount int                `json:"superseded_runs_count,omitempty"`
+	DuplicateRunsCount  int                `json:"duplicate_runs_count,omitempty"`
+	DocsOnlyRunsCount   int                `json:"docs_only_runs_count,omitempty"`
+	BaselineP50Seconds  int                `json:"baseline_p50_seconds,omitempty"`
+	Summary             string             `json:"summary"`
 }
 
 // PatchSpec carries metadata for the deterministic YAML patcher to apply a surgical modification.

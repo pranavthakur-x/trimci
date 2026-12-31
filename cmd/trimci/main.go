@@ -20,6 +20,7 @@ import (
 	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/patcher"
 	"github.com/trimci/trimci/internal/probe"
+	"github.com/trimci/trimci/internal/validation"
 )
 
 func main() {
@@ -110,7 +111,7 @@ func newAuditDirCmd() *cobra.Command {
 				}
 			}
 
-			renderAuditOutput(cmd, reqID, repo.FullName, len(workflows), 0, allFindings, jsonOut)
+			renderAuditOutput(cmd, reqID, repo.FullName, len(workflows), 0, allFindings, validation.Repository(ctx, repo, workflows).Checks, jsonOut)
 			return nil
 		},
 	}
@@ -152,7 +153,7 @@ func newAuditGitHubCmd() *cobra.Command {
 				return err
 			}
 
-			renderAuditOutput(cmd, reqID, res.Repo.FullName, -1, 14, res.Findings, jsonOut)
+			renderAuditOutput(cmd, reqID, res.Repo.FullName, -1, 14, res.Findings, res.Checks, jsonOut)
 			return nil
 		},
 	}
@@ -263,7 +264,7 @@ func loadLocalRepository(rootDir string) (domain.Repository, []domain.WorkflowFi
 	}
 
 	lockCandidates := []string{
-		"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock",
+		"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock",
 		"requirements.txt", "poetry.lock", "uv.lock", "go.sum", "Cargo.lock",
 	}
 	for _, lf := range lockCandidates {
@@ -309,10 +310,13 @@ func loadLocalRepository(rootDir string) (domain.Repository, []domain.WorkflowFi
 			RawYAML: raw,
 		})
 	}
+	if raw, err := os.ReadFile(filepath.Join(wfDir, "actions.lock")); err == nil {
+		ghapp.AttachActionLocks(workflows, raw)
+	}
 	return repo, workflows, nil
 }
 
-func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsDays int, findings []domain.Finding, asJSON bool) {
+func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsDays int, findings []domain.Finding, checks []validation.Check, asJSON bool) {
 	var totalUSD float64
 	var totalMins int
 	for _, f := range findings {
@@ -328,6 +332,7 @@ func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsD
 			"repository":                repoName,
 			"total_monthly_savings_usd": totalUSD,
 			"total_monthly_mins_saved":  totalMins,
+			"validation_checks":         checks,
 			"findings_count":            len(findings),
 			"findings":                  findings,
 		})
@@ -340,7 +345,7 @@ func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsD
 	if wfCount >= 0 {
 		fmt.Fprintf(out, "   Scanned %d workflow file(s) · Found %d checked patch(es)\n", wfCount, len(findings))
 	} else {
-		fmt.Fprintf(out, "   Scanned up to %d days of sampled GitHub Actions runs · Found %d checked patch(es)\n", obsDays, len(findings))
+		fmt.Fprintf(out, "   Scanned up to %d days of sampled GitHub Actions runs · Found %d finding(s)\n", obsDays, len(findings))
 	}
 	if obsDays == 0 {
 		fmt.Fprintln(out, "   Static review. Run history is needed to estimate monthly savings.")
@@ -349,6 +354,20 @@ func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsD
 	}
 	fmt.Fprintf(out, "========================================================================\n\n")
 
+	for _, check := range checks {
+		if check.Status == "pass" {
+			continue
+		}
+		fmt.Fprintf(out, "[%s] %s\n", check.Status, check.Title)
+		for _, loc := range check.Locations {
+			fmt.Fprintf(out, "    %s", loc.Path)
+			if loc.Line > 0 {
+				fmt.Fprintf(out, ":%d", loc.Line)
+			}
+			fmt.Fprintln(out, " "+loc.Job)
+		}
+		fmt.Fprintf(out, "    %s\n    %s\n\n", check.Detail, check.Verify)
+	}
 	if len(findings) == 0 {
 		fmt.Fprintln(out, "No patch passed the checks for the available workflows and run history.")
 		return
@@ -363,6 +382,14 @@ func renderAuditOutput(cmd *cobra.Command, reqID, repoName string, wfCount, obsD
 		fmt.Fprintf(out, "    Rule:     %s\n", f.RuleID)
 		fmt.Fprintf(out, "    Workflow: %s\n", f.WorkflowPath)
 		fmt.Fprintf(out, "    Why:      %s\n", f.Rationale)
+		if replay := f.Evidence.Replay; replay != nil && replay.Overlaps > 0 {
+			fmt.Fprintf(out, "    %d overlapping runs in %d PR samples, %d seconds of observed runner overlap.\n", replay.Overlaps, replay.EligibleRuns, replay.Seconds)
+			if replay.RoundedMinutes != nil {
+				fmt.Fprintf(out, "    Immediate cancellation could avoid up to %d rounded minutes in this sample.\n", *replay.RoundedMinutes)
+			} else {
+				fmt.Fprintln(out, "    Manual review required.", replay.ReviewReason)
+			}
+		}
 		if f.UnifiedDiffPreview != "" {
 			fmt.Fprintln(out, "    Proposed diff after static checks")
 			for _, line := range strings.Split(strings.TrimSuffix(f.UnifiedDiffPreview, "\n"), "\n") {

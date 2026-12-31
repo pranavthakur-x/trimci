@@ -2,6 +2,7 @@ package patcher
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -211,23 +212,18 @@ func applySurgicalPatch(raw []byte, pw *astutil.ParsedWorkflow, spec domain.Patc
 
 // 1. Patch CONCURRENCY_CANCEL: Insert safe PR-scoped concurrency block immediately before `jobs:`.
 func patchConcurrencyCancel(lines []string, pw *astutil.ParsedWorkflow) ([]string, error) {
-	if pw.Workflow.Concurrency != nil && pw.Workflow.Concurrency.Pos != nil {
-		// Upgrade existing concurrency block lacking cancel-in-progress
-		cLineIdx := pw.Workflow.Concurrency.Pos.Line - 1
-		indent := leadingSpaces(lines[cLineIdx]) + "  "
-		insert := []string{
-			indent + "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
-		}
-		return insertAfterLine(lines, cLineIdx, insert), nil
+	if reason := analyzer.ConcurrencyReviewReason(pw); reason != "" {
+		return nil, apperr.New(apperr.CodeValidationFailed, "patcher.patchConcurrencyCancel", reason)
 	}
-
+	// Workflow display names can collide. Use the actual file path as the namespace.
+	pathID := sha256.Sum256([]byte(pw.Path))
 	jobsIdx := findTopLevelKeyLine(lines, "jobs")
 	if jobsIdx < 0 {
 		return nil, apperr.New(apperr.CodeValidationFailed, "patcher.patchConcurrencyCancel", "could not locate top-level jobs: key")
 	}
 	block := []string{
 		"concurrency:",
-		"  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+		fmt.Sprintf("  group: trimci-%x-pr-${{ github.event.pull_request.number || github.run_id }}", pathID[:8]),
 		"  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
 		"",
 	}

@@ -72,6 +72,11 @@ jobs:
 		{ID: 3, Event: "push", HeadBranch: "feat-1", HeadSHA: "sha-dup", CreatedAt: t0.Add(2 * time.Minute), CompletedAt: t0.Add(10 * time.Minute)},
 	}
 
+	for i := range runs {
+		runs[i].RepoID = 777
+		runs[i].RunAttempt = 1
+		runs[i].WorkflowID = 33
+	}
 	probeLow := &domain.ProbeMetrics{PeakCPUPct: 15.0, P95CPUPct: 11.0, PeakRAMMB: 1400, TotalRAMMB: 32768}
 	jobs := []domain.WorkflowJob{
 		{ID: 11, RunID: 1, Name: "lint", RunnerLabels: []string{"macos-latest"}, StartedAt: t0, CompletedAt: t0.Add(5 * time.Minute)},
@@ -83,6 +88,11 @@ jobs:
 		{ID: 33, RunID: 3, Name: "container", RunnerLabels: []string{"ubuntu-latest"}, StartedAt: t0.Add(2 * time.Minute), CompletedAt: t0.Add(9 * time.Minute)},
 	}
 
+	for i := range jobs {
+		jobs[i].RepoID = 777
+		jobs[i].RunAttempt = 1
+		jobs[i].WorkflowID = 33
+	}
 	in := &analyzer.AnalysisInput{
 		Repo: domain.Repository{
 			ID:            777,
@@ -136,6 +146,9 @@ jobs:
 		}
 	}
 
+	if r := byRule[domain.RuleConcurrencyCancel].Evidence.Replay; r == nil || r.ReviewReason == "" || r.RoundedMinutes != nil || r.Overlaps != 1 {
+		t.Fatalf("mixed triggers require manual review: %+v", r)
+	}
 	// Verify Edge Case #1 Guard: Required status check "lint" forced UseInternalPathFilter = true!
 	if !byRule[domain.RuleMissingPathFilters].Patch.UseInternalPathFilter {
 		t.Fatalf("EDGE CASE #1 FAILED: expected UseInternalPathFilter=true when job is a Required Status Check")
@@ -295,4 +308,19 @@ func keysOf(m map[domain.RuleID]domain.Finding) []domain.RuleID {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestSetupGoDefaultCacheDoesNotGenerateSavings(t *testing.T) {
+	for _, input := range []string{"", "        with:\n          cache: false\n"} {
+		raw := "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-go@v5\n" + input + "      - run: go test ./...\n"
+		findings, err := analyzer.NewDefaultEngine().Analyze(t.Context(), &analyzer.AnalysisInput{Workflow: domain.WorkflowFile{Path: "ci.yml", RawYAML: []byte(raw)}, IncludeBelowFloor: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range findings {
+			if f.RuleID == domain.RuleMissingDepCache {
+				t.Fatalf("redundant patch %+v", f)
+			}
+		}
+	}
 }

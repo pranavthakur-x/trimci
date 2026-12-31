@@ -17,6 +17,7 @@ import (
 	"github.com/trimci/trimci/internal/firewall"
 	"github.com/trimci/trimci/internal/guard"
 	"github.com/trimci/trimci/internal/obs"
+	"github.com/trimci/trimci/internal/validation"
 )
 
 type workflowRequest struct {
@@ -24,6 +25,7 @@ type workflowRequest struct {
 	Path           string `json:"path"`
 	YAML           string `json:"yaml"`
 	AI             bool   `json:"ai_review"`
+	Model          string `json:"model"`
 	firewall.Scenario
 }
 
@@ -70,6 +72,17 @@ func (s *Server) handleAPIAnalyzeYAML(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	active, ok := s.teamProcessing(w, r)
+	if !ok {
+		return
+	}
+	if _, err := firewall.ParseScenarioWorkflow(r.Context(), req.Path, []byte(req.YAML)); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	if !s.chargeTeam(w, r, active, 1) {
+		return
+	}
 	report, err := s.reviewYAML(r.Context(), req)
 	if err != nil {
 		writeAppError(w, err)
@@ -80,16 +93,18 @@ func (s *Server) handleAPIAnalyzeYAML(w http.ResponseWriter, r *http.Request) {
 }
 
 type reviewReport struct {
-	Patches        map[string]string       `json:"patches,omitempty"`
-	RequestID      string                  `json:"request_id"`
-	Findings       []domain.Finding        `json:"findings"`
-	SecretWarnings []guard.SecretDetection `json:"secret_warnings"`
-	Diagnostics    []string                `json:"diagnostics"`
-	Projection     firewall.Projection     `json:"projection"`
-	Scenario       firewall.Scenario       `json:"scenario"`
-	AI             *assist.Review          `json:"ai_review,omitempty"`
-	AINotice       string                  `json:"ai_notice,omitempty"`
-	Withheld       int                     `json:"withheld"`
+	ValidationChecks []validation.Check      `json:"validation_checks,omitempty"`
+	DetectedStacks   []string                `json:"detected_stacks,omitempty"`
+	Patches          map[string]string       `json:"patches,omitempty"`
+	RequestID        string                  `json:"request_id"`
+	Findings         []domain.Finding        `json:"findings"`
+	SecretWarnings   []guard.SecretDetection `json:"secret_warnings"`
+	Diagnostics      []string                `json:"diagnostics"`
+	Projection       firewall.Projection     `json:"projection"`
+	Scenario         firewall.Scenario       `json:"scenario"`
+	AI               *assist.Review          `json:"ai_review,omitempty"`
+	AINotice         string                  `json:"ai_notice,omitempty"`
+	Withheld         int                     `json:"withheld"`
 }
 
 func (s *Server) reviewYAML(ctx context.Context, req workflowRequest) (reviewReport, error) {
@@ -104,6 +119,8 @@ func (s *Server) reviewYAML(ctx context.Context, req workflowRequest) (reviewRep
 		SecretWarnings: guard.ScanHardcodedSecrets(wf.RawYAML),
 		Projection:     firewall.Project(ctx, pw, repo.Config, req.Scenario),
 	}
+	signals := validation.Workflow(pw, repo)
+	report.DetectedStacks, report.ValidationChecks = signals.Stacks, signals.Checks
 	hasSecrets := len(report.SecretWarnings) > 0 || guard.ScrubSecrets(req.YAML) != req.YAML
 	if req.IncludePatches && !hasSecrets {
 		report.Patches = make(map[string]string)
@@ -149,10 +166,22 @@ func (s *Server) reviewYAML(ctx context.Context, req workflowRequest) (reviewRep
 	if req.AI {
 		if hasSecrets {
 			report.AINotice = "AI review skipped. Remove the detected credentials and run the review again."
-		} else if result, err := s.assistClient().ReviewWorkflow(ctx, pw, nil, report.Findings); err == nil {
-			report.AI = &result
 		} else {
-			report.AINotice = "AI review was unavailable. The findings below come from local checks."
+			client := s.assistClient()
+			if m := strings.TrimSpace(req.Model); m != "" && aiModelIDRE.MatchString(m) {
+				client.Model = m
+			}
+			var known []string
+			for _, chk := range signals.Checks {
+				if chk.Status != "pass" {
+					known = append(known, chk.ID)
+				}
+			}
+			if result, err := client.ReviewWorkflow(ctx, pw, nil, report.Findings, known...); err == nil {
+				report.AI = &result
+			} else {
+				report.AINotice = "AI review was unavailable. The findings below come from local checks."
+			}
 		}
 	}
 	// Strip credential-shaped literals from workflow-derived labels.

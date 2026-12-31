@@ -2,6 +2,18 @@ import { NextRequest, NextResponse } from "next/server";
 
 const API = process.env.TRIMCI_API_URL || "http://127.0.0.1:8080";
 
+// A catch-all segment must not escape its assigned upstream prefix after URL normalization.
+export function validProxySegments(path: string[]): boolean {
+  return (
+    path.length > 0 &&
+    path.length <= 20 &&
+    path.every(
+      (part) =>
+        part !== "." && part !== ".." && /^[A-Za-z0-9_.~-]{1,200}$/.test(part),
+    )
+  );
+}
+
 export async function proxyToAPI(
   req: NextRequest,
   destPath: string,
@@ -12,9 +24,13 @@ export async function proxyToAPI(
     const site = req.headers.get("sec-fetch-site");
     if (
       (site && site !== "same-origin" && site !== "none") ||
-      (origin && new URL(req.url).protocol + "//" + req.headers.get("host") !== origin)
+      (origin &&
+        new URL(req.url).protocol + "//" + req.headers.get("host") !== origin)
     ) {
-      return NextResponse.json({ message: "Cross-origin request rejected." }, { status: 403 });
+      return NextResponse.json(
+        { message: "Cross-origin request rejected." },
+        { status: 403 },
+      );
     }
   }
   const target = new URL(destPath + req.nextUrl.search, API);
@@ -27,7 +43,9 @@ export async function proxyToAPI(
   // Forward original browser host & scheme so OAuth / GitHub App redirects resolve accurately.
   const host = req.headers.get("x-forwarded-host") || req.headers.get("host");
   if (host) headers.set("x-forwarded-host", host);
-  const proto = req.headers.get("x-forwarded-proto") || req.nextUrl.protocol.replace(":", "");
+  const proto =
+    req.headers.get("x-forwarded-proto") ||
+    req.nextUrl.protocol.replace(":", "");
   if (proto) headers.set("x-forwarded-proto", proto);
 
   // Preserve webhook signature headers when proxying external GitHub / Stripe deliveries.
@@ -68,10 +86,18 @@ export async function proxyToAPI(
   const response = new NextResponse(upstream.body, { status: upstream.status });
   upstream.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (lower === "set-cookie" || lower === "transfer-encoding" || lower === "content-encoding") return;
+    if (
+      lower === "set-cookie" ||
+      lower === "transfer-encoding" ||
+      lower === "content-encoding"
+    )
+      return;
     response.headers.set(key, value);
   });
-  const cookies = typeof upstream.headers.getSetCookie === "function" ? upstream.headers.getSetCookie() : [];
+  const cookies =
+    typeof upstream.headers.getSetCookie === "function"
+      ? upstream.headers.getSetCookie()
+      : [];
   for (const cookieValue of cookies) {
     response.headers.append("set-cookie", cookieValue);
   }

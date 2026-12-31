@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS workflow_files (
     UNIQUE (repo_id, path)
 );
 
+ALTER TABLE workflow_files ADD COLUMN IF NOT EXISTS action_locks JSONB;
+
 -- Monthly Range-Partitioned Telemetry Tables (with DEFAULT partition so arbitrary backfill dates never fail!)
 CREATE TABLE IF NOT EXISTS workflow_runs (
     id                 BIGINT NOT NULL,
@@ -224,3 +226,17 @@ CREATE TABLE IF NOT EXISTS job_queue (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_job_queue_poll ON job_queue (state, run_at ASC);
+
+-- Sanitized derived log evidence; raw job logs are never stored.
+ALTER TABLE workflow_jobs ADD COLUMN IF NOT EXISTS signals_json JSONB;
+
+-- Team workspaces, invitations, repository bindings, and credit transactions.
+CREATE TABLE IF NOT EXISTS trimci_teams_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    data JSONB NOT NULL
+);
+INSERT INTO trimci_teams_state (id, data)
+VALUES (1, '{"Workspaces":{},"Repos":{}}'::jsonb)
+ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS trimci_investigations (workspace text NOT NULL, repo_id bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY(workspace,repo_id));

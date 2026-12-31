@@ -3,25 +3,25 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/trimci/trimci/internal/apperr"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/ghapp"
 	"github.com/trimci/trimci/internal/guard"
-	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/queue"
 	"github.com/trimci/trimci/internal/ratelimit"
+	"github.com/trimci/trimci/internal/teams"
 )
 
 // SelectedRepoEntry persists a checked repository across in-memory local server restarts.
@@ -31,6 +31,15 @@ type SelectedRepoEntry struct {
 	FullName       string `json:"full_name"`
 	DefaultBranch  string `json:"default_branch,omitempty"`
 	IsPrivate      bool   `json:"is_private,omitempty"`
+}
+
+type persistedAIConfig struct {
+	Provider        string `json:"provider,omitempty"`
+	BaseURL         string `json:"base_url,omitempty"`
+	Model           string `json:"model,omitempty"`
+	APIKey          string `json:"api_key,omitempty"`
+	MaxTokens       int    `json:"max_tokens,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type persistedGitHubAppConfig struct {
@@ -44,6 +53,7 @@ type persistedGitHubAppConfig struct {
 	PrivateKeyPEM string              `json:"private_key_pem"`
 	SessionSecret string              `json:"session_secret"`
 	SelectedRepos []SelectedRepoEntry `json:"selected_repos,omitempty"`
+	AI            *persistedAIConfig  `json:"ai,omitempty"`
 	CreatedAt     time.Time           `json:"created_at"`
 }
 
@@ -61,6 +71,10 @@ func (s *Server) loadPersistedGitHubAppConfig() {
 		return
 	}
 
+	liveMatches := true
+	if gw, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); ok && gw != nil && gw.ActiveAppID() > 0 && gw.ActiveAppID() != saved.AppID {
+		liveMatches = false
+	}
 	s.authMu.Lock()
 	if s.authState.clientID == "" && saved.ClientID != "" && saved.ClientSecret != "" {
 		s.authState.clientID = strings.TrimSpace(saved.ClientID)
@@ -75,13 +89,14 @@ func (s *Server) loadPersistedGitHubAppConfig() {
 	if s.authState.sessionSecret == "" && s.authState.clientID != "" {
 		s.authState.sessionSecret = randomHex(32)
 	}
-	if s.authState.appID == 0 && saved.AppID > 0 {
+	matchesClient := liveMatches && s.authState.clientID != "" && s.authState.clientID == strings.TrimSpace(saved.ClientID)
+	if matchesClient && s.authState.appID == 0 && saved.AppID > 0 {
 		s.authState.appID = saved.AppID
 	}
-	if s.authState.appSlug == "" && saved.Slug != "" {
+	if matchesClient && s.authState.appSlug == "" && saved.Slug != "" {
 		s.authState.appSlug = strings.TrimSpace(saved.Slug)
 	}
-	if s.authState.appHTMLURL == "" && saved.HTMLURL != "" {
+	if matchesClient && s.authState.appHTMLURL == "" && saved.HTMLURL != "" {
 		s.authState.appHTMLURL = strings.TrimSpace(saved.HTMLURL)
 	}
 	if len(saved.SelectedRepos) > 0 {
@@ -89,8 +104,68 @@ func (s *Server) loadPersistedGitHubAppConfig() {
 	}
 	s.authMu.Unlock()
 
-	if liveGW, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); ok && liveGW != nil && saved.AppID > 0 && strings.TrimSpace(saved.PrivateKeyPEM) != "" {
-		liveGW.ConfigureApp(saved.AppID, []byte(saved.PrivateKeyPEM))
+	if saved.AI != nil && strings.TrimSpace(s.cfg.OpenAIAPIKey) == "" {
+		s.aiMu.Lock()
+		s.aiState = *saved.AI
+		s.aiDynamicSet = true
+		s.aiMu.Unlock()
+	}
+
+	if liveGW, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); ok && liveGW != nil && matchesClient && saved.AppID > 0 && strings.TrimSpace(saved.PrivateKeyPEM) != "" {
+		liveGW.ConfigureAppIfUnset(saved.AppID, []byte(saved.PrivateKeyPEM))
+	}
+}
+
+// reloadLocalAppIfMissing only fills an empty live gateway for the active OAuth client.
+// A file fingerprint avoids reparsing an unchanged config on every refresh.
+func (s *Server) reloadLocalAppIfMissing() {
+	gw, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway)
+	if !ok || gw == nil || gw.AppConfigured() {
+		return
+	}
+	path := strings.TrimSpace(s.cfg.AppConfigPath)
+	if path == "" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() <= 0 || info.Size() > 64*1024 || !info.Mode().IsRegular() {
+		return
+	}
+	stamp := fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+	s.authMu.Lock()
+	if s.authState.appReloadStamp == stamp {
+		s.authMu.Unlock()
+		return
+	}
+	s.authState.appReloadStamp = stamp
+	s.authMu.Unlock()
+	file, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))
+	_ = file.Close()
+	if err != nil || len(raw) > 64*1024 {
+		return
+	}
+	var saved persistedGitHubAppConfig
+	if json.Unmarshal(raw, &saved) != nil || saved.AppID <= 0 || strings.TrimSpace(saved.ClientID) == "" || strings.TrimSpace(saved.PrivateKeyPEM) == "" {
+		return
+	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if s.authState.clientID != strings.TrimSpace(saved.ClientID) || (s.authState.appID > 0 && s.authState.appID != saved.AppID) {
+		return
+	}
+	if !gw.ConfigureAppIfUnset(saved.AppID, []byte(saved.PrivateKeyPEM)) {
+		return
+	}
+	s.authState.appID = saved.AppID
+	if s.authState.appSlug == "" {
+		s.authState.appSlug = strings.TrimSpace(saved.Slug)
+	}
+	if s.authState.appHTMLURL == "" {
+		s.authState.appHTMLURL = strings.TrimSpace(saved.HTMLURL)
 	}
 }
 
@@ -125,69 +200,13 @@ func (s *Server) savePersistedGitHubAppConfig(mutator func(*persistedGitHubAppCo
 	return nil
 }
 
-// RestoreSelectedRepositories re-hydrates checked repositories on startup when running with in-memory storage.
-func (s *Server) RestoreSelectedRepositories(ctx context.Context) {
-	s.authMu.RLock()
-	selected := append([]SelectedRepoEntry(nil), s.authState.selectedRepos...)
-	s.authMu.RUnlock()
-	if len(selected) == 0 || !s.githubAppConfigured() {
-		return
-	}
-	st := s.activeStore()
-	existingRepos, _ := st.ListRepositories(ctx)
-	existingByName := make(map[string]domain.Repository, len(existingRepos))
-	for _, r := range existingRepos {
-		existingByName[strings.ToLower(r.FullName)] = r
-	}
-
-	for _, entry := range selected {
-		owner, name, ok := strings.Cut(entry.FullName, "/")
-		if !ok || owner == "" || name == "" {
-			continue
-		}
-		if ex, found := existingByName[strings.ToLower(entry.FullName)]; found && ex.IsEnabled && ex.BackfillStatus == "completed" {
-			continue
-		}
-		if entry.InstallationID > 0 {
-			_ = ghapp.EnsureOrgAndInstallation(ctx, st, entry.InstallationID, 0, owner, domain.ModeReadOnly)
-			if !s.billingConfigured() {
-				_ = st.UpdateOrganizationPlan(ctx, "", owner, domain.PlanTeam)
-			}
-		}
-		repoID := entry.ID
-		if repoID <= 0 {
-			repoID = stripeOrgID(entry.FullName)
-		}
-		branch := entry.DefaultBranch
-		if branch == "" {
-			branch = "main"
-		}
-		_ = st.UpsertRepository(ctx, domain.Repository{
-			ID:             repoID,
-			InstallationID: entry.InstallationID,
-			FullName:       entry.FullName,
-			DefaultBranch:  branch,
-			IsPrivate:      entry.IsPrivate,
-			IsEnabled:      true,
-			BackfillStatus: "scanning",
-			Config:         domain.DefaultRepoConfig(),
-			CreatedAt:      time.Now().UTC(),
-		})
-		if s.cfg.Queue != nil && entry.InstallationID > 0 {
-			_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobRepoBackfillAndAudit, entry.InstallationID, BackfillJobPayload{
-				InstallationID: entry.InstallationID,
-				Owner:          owner,
-				Repo:           name,
-			}, 0)
-		}
-	}
-}
+var githubAppSlugPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,98}[A-Za-z0-9])?$`)
 
 func (s *Server) resolveGitHubAppSlug(ctx context.Context) string {
 	s.authMu.RLock()
 	slug := s.authState.appSlug
 	s.authMu.RUnlock()
-	if slug != "" {
+	if githubAppSlugPattern.MatchString(slug) {
 		return slug
 	}
 	liveGW, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway)
@@ -197,11 +216,11 @@ func (s *Server) resolveGitHubAppSlug(ctx context.Context) string {
 	lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	fetchedSlug, htmlURL, err := liveGW.FetchAppSlug(lookupCtx)
-	if err != nil || fetchedSlug == "" {
+	if err != nil || !githubAppSlugPattern.MatchString(fetchedSlug) {
 		return ""
 	}
 	s.authMu.Lock()
-	if s.authState.appSlug == "" {
+	if !githubAppSlugPattern.MatchString(s.authState.appSlug) {
 		s.authState.appSlug = fetchedSlug
 	}
 	if s.authState.appHTMLURL == "" && htmlURL != "" {
@@ -210,22 +229,6 @@ func (s *Server) resolveGitHubAppSlug(ctx context.Context) string {
 	slug = s.authState.appSlug
 	s.authMu.Unlock()
 	return slug
-}
-
-func (s *Server) userHasEnabledRepos(ctx context.Context, user sessionUser) bool {
-	repos, err := s.activeStore().ListRepositories(ctx)
-	if err != nil {
-		return false
-	}
-	for _, repo := range repos {
-		if !repo.IsEnabled || isSampleRepository(repo) {
-			continue
-		}
-		if !s.oauthEnabled() || s.canSeeOwner(user, repo.FullName) {
-			return true
-		}
-	}
-	return false
 }
 
 func isPublicHTTPSURL(rawURL string) bool {
@@ -240,223 +243,6 @@ func isPublicHTTPSURL(rawURL string) bool {
 	return true
 }
 
-// handleAPIGitHubManifest prepares a 1-click GitHub App Manifest registration payload so users
-// never have to create apps manually or copy-paste client secrets, private keys, or webhook secrets.
-func (s *Server) handleAPIGitHubManifest(w http.ResponseWriter, r *http.Request) {
-	if !guard.VerifySameOriginBrowserPOST(r) {
-		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAPIGitHubManifest", "cross-origin POST rejected"))
-		return
-	}
-	if s.oauthEnabled() {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"already_configured": true,
-			"redirect_url":       "/auth/github?intent=install",
-		})
-		return
-	}
-
-	var req struct {
-		Org string `json:"org"`
-	}
-	raw, _ := io.ReadAll(io.LimitReader(r.Body, 8*1024))
-	if len(strings.TrimSpace(string(raw))) > 0 {
-		_ = json.Unmarshal(raw, &req)
-	}
-	org := strings.TrimSpace(strings.TrimPrefix(req.Org, "@"))
-	if org != "" && !reValidGitHubHandle.MatchString(org) {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleAPIGitHubManifest", "invalid GitHub organization handle"))
-		return
-	}
-
-	baseURL := s.externalBaseURL(r)
-	state := randomHex(16)
-	http.SetCookie(w, &http.Cookie{
-		Name:     manifestStateCookie,
-		Value:    state,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   s.isSecureCookie(r),
-		MaxAge:   900,
-	})
-
-	hookAttrs := map[string]any{
-		"url":    "https://example.com/webhooks/github",
-		"active": false,
-	}
-	if isPublicHTTPSURL(baseURL) {
-		hookAttrs = map[string]any{
-			"url":    baseURL + "/webhooks/github",
-			"active": true,
-		}
-	}
-
-	manifest := map[string]any{
-		"name":                     "TrimCI-" + randomHex(2),
-		"url":                      baseURL,
-		"hook_attributes":          hookAttrs,
-		"redirect_url":             baseURL + "/auth/github/manifest-callback",
-		"callback_urls":            []string{baseURL + "/auth/github/callback"},
-		"request_oauth_on_install": true,
-		"public":                   true,
-		"default_permissions": map[string]string{
-			"metadata":      "read",
-			"actions":       "write",
-			"contents":      "write",
-			"workflows":     "write",
-			"pull_requests": "write",
-			"issues":        "write",
-		},
-		"default_events": []string{
-			"workflow_run",
-			"pull_request",
-			"issues",
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		writeAppError(w, apperr.Wrap(apperr.CodeInternal, "web.handleAPIGitHubManifest", "failed building GitHub App manifest", err))
-		return
-	}
-
-	actionURL := s.githubWebBase() + "/settings/apps/new?state=" + url.QueryEscape(state)
-	if org != "" {
-		actionURL = s.githubWebBase() + "/organizations/" + url.PathEscape(org) + "/settings/apps/new?state=" + url.QueryEscape(state)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"already_configured": false,
-		"action_url":         actionURL,
-		"manifest":           string(manifestBytes),
-	})
-}
-
-// handleAuthManifestCallback exchanges GitHub's temporary manifest `code` for permanent GitHub App
-// credentials, persists them automatically, hot-reloads the server, and forwards straight to App installation.
-func (s *Server) handleAuthManifestCallback(w http.ResponseWriter, r *http.Request) {
-	ctx, span := obs.StartSpan(r.Context(), "web.handleAuthManifestCallback")
-	var err error
-	defer span.End(&err)
-
-	stateCookie, cErr := r.Cookie(manifestStateCookie)
-	queryState := strings.TrimSpace(r.URL.Query().Get("state"))
-	if cErr != nil || stateCookie.Value == "" || stateCookie.Value != queryState {
-		err = apperr.New(apperr.CodeUnauthorized, "web.handleAuthManifestCallback", "invalid manifest state")
-		http.Redirect(w, r, "/login?error=state_expired", http.StatusFound)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{Name: manifestStateCookie, Path: "/", HttpOnly: true, MaxAge: -1})
-
-	code := strings.TrimSpace(r.URL.Query().Get("code"))
-	if code == "" {
-		err = apperr.New(apperr.CodeInvalidInput, "web.handleAuthManifestCallback", "missing manifest code")
-		http.Redirect(w, r, "/login?error=missing_code", http.StatusFound)
-		return
-	}
-
-	convURL := s.githubAPIBase() + "/app-manifests/" + url.PathEscape(code) + "/conversions"
-	req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, convURL, nil)
-	if reqErr != nil {
-		err = apperr.Wrap(apperr.CodeInternal, "web.handleAuthManifestCallback", "failed creating conversion request", reqErr)
-		http.Redirect(w, r, "/login?error=manifest_exchange_failed", http.StatusFound)
-		return
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "TrimCI-Autopilot/1.0")
-
-	resp, doErr := http.DefaultClient.Do(req)
-	if doErr != nil {
-		err = apperr.Wrap(apperr.CodeUpstreamGitHub, "web.handleAuthManifestCallback", "manifest conversion HTTP failed", doErr)
-		http.Redirect(w, r, "/login?error=manifest_exchange_failed", http.StatusFound)
-		return
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode >= 300 {
-		err = apperr.New(apperr.CodeUpstreamGitHub, "web.handleAuthManifestCallback", fmt.Sprintf("GitHub manifest conversion returned HTTP %d", resp.StatusCode))
-		http.Redirect(w, r, "/login?error=manifest_exchange_failed", http.StatusFound)
-		return
-	}
-
-	var converted struct {
-		ID            int64  `json:"id"`
-		Slug          string `json:"slug"`
-		Name          string `json:"name"`
-		HTMLURL       string `json:"html_url"`
-		ClientID      string `json:"client_id"`
-		ClientSecret  string `json:"client_secret"`
-		WebhookSecret string `json:"webhook_secret"`
-		PEM           string `json:"pem"`
-	}
-	if jErr := json.Unmarshal(raw, &converted); jErr != nil || converted.ID == 0 || converted.ClientID == "" || converted.ClientSecret == "" || converted.PEM == "" {
-		err = apperr.New(apperr.CodeUpstreamGitHub, "web.handleAuthManifestCallback", "incomplete credentials returned by GitHub manifest conversion")
-		http.Redirect(w, r, "/login?error=manifest_exchange_failed", http.StatusFound)
-		return
-	}
-
-	sessionSec := strings.TrimSpace(s.cfg.SessionSecret)
-	if sessionSec == "" {
-		sessionSec = randomHex(32)
-	}
-
-	s.authMu.Lock()
-	s.authState.appID = converted.ID
-	s.authState.appSlug = strings.TrimSpace(converted.Slug)
-	s.authState.appHTMLURL = strings.TrimSpace(converted.HTMLURL)
-	s.authState.clientID = strings.TrimSpace(converted.ClientID)
-	s.authState.clientSecret = strings.TrimSpace(converted.ClientSecret)
-	s.authState.webhookSecret = strings.TrimSpace(converted.WebhookSecret)
-	if s.authState.sessionSecret == "" {
-		s.authState.sessionSecret = sessionSec
-	} else {
-		sessionSec = s.authState.sessionSecret
-	}
-	s.authMu.Unlock()
-
-	if liveGW, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); ok && liveGW != nil {
-		liveGW.ConfigureApp(converted.ID, []byte(converted.PEM))
-	}
-
-	_ = s.savePersistedGitHubAppConfig(func(cfg *persistedGitHubAppConfig) {
-		cfg.AppID = converted.ID
-		cfg.Slug = converted.Slug
-		cfg.Name = converted.Name
-		cfg.HTMLURL = converted.HTMLURL
-		cfg.ClientID = converted.ClientID
-		cfg.ClientSecret = converted.ClientSecret
-		cfg.WebhookSecret = converted.WebhookSecret
-		cfg.PrivateKeyPEM = converted.PEM
-		cfg.SessionSecret = sessionSec
-	})
-
-	oauthState := randomHex(16)
-	secure := s.isSecureCookie(r)
-	http.SetCookie(w, &http.Cookie{
-		Name:     oauthStateCookie,
-		Value:    oauthState,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   secure,
-		MaxAge:   600,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     oauthIntentCookie,
-		Value:    "install",
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   secure,
-		MaxAge:   600,
-	})
-
-	if converted.Slug != "" {
-		http.Redirect(w, r, s.githubWebBase()+"/apps/"+url.PathEscape(converted.Slug)+"/installations/new?state="+url.QueryEscape(oauthState), http.StatusFound)
-		return
-	}
-	http.Redirect(w, r, "/auth/github?intent=install", http.StatusFound)
-}
-
 func (s *Server) handleAuthGitHubInstall(w http.ResponseWriter, r *http.Request) {
 	if !s.oauthEnabled() {
 		http.Redirect(w, r, "/login?connect=1", http.StatusFound)
@@ -464,7 +250,7 @@ func (s *Server) handleAuthGitHubInstall(w http.ResponseWriter, r *http.Request)
 	}
 	slug := s.resolveGitHubAppSlug(r.Context())
 	if slug == "" {
-		http.Redirect(w, r, "/auth/github?intent=install", http.StatusFound)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "GitHub App installation is unavailable until its App slug is configured."})
 		return
 	}
 	state := randomHex(16)
@@ -512,370 +298,283 @@ type selectableRepoView struct {
 
 // handleAPIGitHubRepositories lists all GitHub repositories across the user's connected GitHub App installations
 // so they can simply check the repositories where TrimCI should run.
+func (s *Server) accessibleGitHubRepos(ctx context.Context, user sessionUser) ([]ghapp.RemoteRepositoryInfo, error) {
+	token := s.userTokenForSession(user)
+	if token == "" {
+		return nil, apperr.New(apperr.CodeUnauthorized, "web.repositories", "Sign in again to access GitHub repositories")
+	}
+	if !s.githubAppLogin() {
+		return fetchClassicOAuthUserRepos(ctx, s.githubAPIBase(), token)
+	}
+	insts, err := fetchUserInstallations(ctx, s.githubAPIBase(), token)
+	if err != nil {
+		return nil, err
+	}
+	var result []ghapp.RemoteRepositoryInfo
+	for _, inst := range insts {
+		repos, e := fetchUserInstallationRepos(ctx, s.githubAPIBase(), token, inst.ID)
+		if e != nil {
+			return nil, e
+		}
+		result = append(result, repos...)
+	}
+	return result, nil
+}
 func (s *Server) handleAPIGitHubRepositories(w http.ResponseWriter, r *http.Request) {
-	ctx, span := obs.StartSpan(r.Context(), "web.handleAPIGitHubRepositories")
-	var err error
-	defer span.End(&err)
-
+	a, e := s.teamAccess(r)
+	if e != nil {
+		teamError(w, e)
+		return
+	}
 	user, ok := s.requireUser(w, r)
 	if !ok {
 		return
 	}
-	_, signedIn := s.currentUser(r)
-	userToken := s.userTokenForSession(user)
-	apiBase := s.githubAPIBase()
-	st := s.activeStore()
-
-	instByID := make(map[int64]ghapp.AppInstallationInfo)
-	repoByKey := make(map[string]ghapp.RemoteRepositoryInfo)
-
-	// 1. Primary discovery via user OAuth token (`GET /user/installations` + `/user/installations/{id}/repositories`).
-	if userToken != "" {
-		if userInsts, uErr := fetchUserInstallations(ctx, apiBase, userToken); uErr == nil {
-			orgSet := make(map[string]bool, len(user.Orgs)+len(userInsts))
-			if user.Login != "" {
-				orgSet[strings.ToLower(user.Login)] = true
-			}
-			for _, o := range user.Orgs {
-				orgSet[strings.ToLower(o)] = true
-			}
-			orgsUpdated := false
-
-			for _, inst := range userInsts {
-				instByID[inst.ID] = inst
-				_ = ghapp.EnsureOrgAndInstallation(ctx, st, inst.ID, inst.AccountID, inst.AccountLogin, domain.ModeReadOnly)
-				if !s.billingConfigured() {
-					_ = st.UpdateOrganizationPlan(ctx, "", inst.AccountLogin, domain.PlanTeam)
-				}
-				if inst.AccountLogin != "" && !orgSet[strings.ToLower(inst.AccountLogin)] {
-					orgSet[strings.ToLower(inst.AccountLogin)] = true
-					user.Orgs = append(user.Orgs, inst.AccountLogin)
-					orgsUpdated = true
-				}
-				if repos, rErr := fetchUserInstallationRepos(ctx, apiBase, userToken, inst.ID); rErr == nil {
-					for _, rp := range repos {
-						repoByKey[strings.ToLower(rp.FullName)] = rp
-					}
-				}
-			}
-			if orgsUpdated && signedIn {
-				s.writeSession(w, r, user)
-			}
-		}
+	repos, e := s.accessibleGitHubRepos(r.Context(), user)
+	if e != nil {
+		writeAppError(w, e)
+		return
 	}
-
-	// 2. Fallback / complement via GitHub App JWT + Installation tokens (works even after server restarts!).
-	if liveGW, isLive := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); isLive && liveGW != nil && liveGW.AppConfigured() {
-		if appInsts, aErr := liveGW.ListAppInstallations(ctx); aErr == nil {
-			for _, inst := range appInsts {
-				if s.oauthEnabled() && !s.canSeeOwner(user, inst.AccountLogin) {
-					continue
-				}
-				if _, exists := instByID[inst.ID]; !exists {
-					instByID[inst.ID] = inst
-				}
-				_ = ghapp.EnsureOrgAndInstallation(ctx, st, inst.ID, inst.AccountID, inst.AccountLogin, domain.ModeReadOnly)
-				if !s.billingConfigured() {
-					_ = st.UpdateOrganizationPlan(ctx, "", inst.AccountLogin, domain.PlanTeam)
-				}
-				if repos, rErr := liveGW.ListInstallationRepositories(ctx, inst.ID); rErr == nil {
-					for _, rp := range repos {
-						key := strings.ToLower(rp.FullName)
-						if _, exists := repoByKey[key]; !exists {
-							repoByKey[key] = rp
-						}
-					}
-				}
-			}
-		}
+	stored, _ := s.activeStore().ListRepositories(r.Context())
+	byID := map[int64]domain.Repository{}
+	for _, repo := range stored {
+		byID[repo.ID] = repo
 	}
-
-	// 3. Classic OAuth App fallback (when no GitHub App is configured, only GITHUB_CLIENT_ID/SECRET).
-	if len(repoByKey) == 0 && userToken != "" && !s.githubAppConfigured() {
-		if oauthRepos, oErr := fetchClassicOAuthUserRepos(ctx, apiBase, userToken); oErr == nil {
-			for _, rp := range oauthRepos {
-				if !s.oauthEnabled() || s.canSeeOwner(user, rp.FullName) {
-					repoByKey[strings.ToLower(rp.FullName)] = rp
-				}
-			}
+	views := []selectableRepoView{}
+	for _, rp := range repos {
+		owner, e := s.teams.WorkspaceForRepo(r.Context(), rp.ID)
+		if e != nil {
+			teamError(w, e)
+			return
 		}
-	}
-
-	// 4. Cross-reference with Store to set `checked` and `backfill_status` (and include any already-tracked repos).
-	storedRepos, _ := st.ListRepositories(ctx)
-	storedByKey := make(map[string]domain.Repository, len(storedRepos))
-	for _, sr := range storedRepos {
-		if isSampleRepository(sr) {
+		if owner != "" && owner != a.ID {
 			continue
 		}
-		if s.oauthEnabled() && !s.canSeeOwner(user, sr.FullName) {
-			continue
-		}
-		key := strings.ToLower(sr.FullName)
-		storedByKey[key] = sr
-		if _, exists := repoByKey[key]; !exists && sr.IsEnabled {
-			owner, name, _ := strings.Cut(sr.FullName, "/")
-			repoByKey[key] = ghapp.RemoteRepositoryInfo{
-				ID:             sr.ID,
-				InstallationID: sr.InstallationID,
-				FullName:       sr.FullName,
-				Owner:          owner,
-				Name:           name,
-				DefaultBranch:  sr.DefaultBranch,
-				IsPrivate:      sr.IsPrivate,
-			}
-		}
+		sr := byID[rp.ID]
+		views = append(views, selectableRepoView{ID: rp.ID, InstallationID: rp.InstallationID, FullName: rp.FullName, Owner: rp.Owner, Name: rp.Name, DefaultBranch: rp.DefaultBranch, IsPrivate: rp.IsPrivate, Checked: owner == a.ID && sr.IsEnabled, BackfillStatus: sr.BackfillStatus})
 	}
-
-	views := make([]selectableRepoView, 0, len(repoByKey))
-	for key, rp := range repoByKey {
-		sr, hasStored := storedByKey[key]
-		branch := rp.DefaultBranch
-		if branch == "" && hasStored && sr.DefaultBranch != "" {
-			branch = sr.DefaultBranch
-		}
-		if branch == "" {
-			branch = "main"
-		}
-		views = append(views, selectableRepoView{
-			ID:             rp.ID,
-			InstallationID: rp.InstallationID,
-			FullName:       rp.FullName,
-			Owner:          rp.Owner,
-			Name:           rp.Name,
-			DefaultBranch:  branch,
-			IsPrivate:      rp.IsPrivate,
-			Checked:        hasStored && sr.IsEnabled,
-			BackfillStatus: sr.BackfillStatus,
-		})
-	}
-	sort.Slice(views, func(i, j int) bool {
-		if views[i].Checked != views[j].Checked {
-			return views[i].Checked
-		}
-		return strings.ToLower(views[i].FullName) < strings.ToLower(views[j].FullName)
-	})
-
-	installations := make([]ghapp.AppInstallationInfo, 0, len(instByID))
-	for _, inst := range instByID {
-		installations = append(installations, inst)
-	}
-	sort.Slice(installations, func(i, j int) bool {
-		return strings.ToLower(installations[i].AccountLogin) < strings.ToLower(installations[j].AccountLogin)
-	})
-
-	slug := s.resolveGitHubAppSlug(ctx)
+	sort.Slice(views, func(i, j int) bool { return strings.ToLower(views[i].FullName) < strings.ToLower(views[j].FullName) })
+	slug := s.resolveGitHubAppSlug(r.Context())
 	installURL := ""
-	if slug != "" || s.oauthEnabled() {
+	if slug != "" {
 		installURL = "/auth/github/install"
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"connected":      s.oauthEnabled() && signedIn,
-		"app_configured": s.githubAppConfigured(),
-		"app_slug":       slug,
-		"install_url":    installURL,
-		"installations":  installations,
-		"repositories":   views,
-	})
+	writeJSON(w, 200, map[string]any{"connected": true, "app_configured": s.githubAppConfigured(), "app_slug": slug, "install_url": installURL, "installations": []any{}, "repositories": views})
 }
-
-// handleAPIGitHubRepositorySelection saves the user's checked repositories, disables unchecked ones,
-// and immediately runs TrimCI's workflow & telemetry audit across the selected repositories.
 func (s *Server) handleAPIGitHubRepositorySelection(w http.ResponseWriter, r *http.Request) {
-	ctx, span := obs.StartSpan(r.Context(), "web.handleAPIGitHubRepositorySelection")
-	var err error
-	defer span.End(&err)
-
 	if !guard.VerifySameOriginBrowserPOST(r) {
-		err = apperr.New(apperr.CodeForbidden, "web.handleAPIGitHubRepositorySelection", "cross-origin POST rejected")
-		writeAppError(w, err)
+		teamError(w, teams.ErrForbidden)
+		return
+	}
+	a, ok := s.teamProcessing(w, r)
+	if !ok {
+		return
+	}
+	if a.Role != "owner" && a.Role != "admin" {
+		teamError(w, teams.ErrForbidden)
 		return
 	}
 	user, ok := s.requireUser(w, r)
 	if !ok {
 		return
 	}
-
 	var req struct {
 		Selected []SelectedRepoEntry `json:"selected"`
 		Rescan   bool                `json:"rescan"`
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(r.Body, 256*1024))
-	if readErr != nil || json.Unmarshal(raw, &req) != nil {
-		err = apperr.New(apperr.CodeInvalidInput, "web.handleAPIGitHubRepositorySelection", "invalid selection JSON")
-		writeAppError(w, err)
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024))
+	if err := decoder.Decode(&req); err != nil || req.Selected == nil {
+		teamError(w, teams.ErrInvalid)
+		return
+	}
+	var extra any
+	if decoder.Decode(&extra) != io.EOF {
+		teamError(w, teams.ErrInvalid)
 		return
 	}
 	if len(req.Selected) > 200 {
-		err = apperr.New(apperr.CodeInvalidInput, "web.handleAPIGitHubRepositorySelection", "select up to 200 repositories at a time")
-		writeAppError(w, err)
+		teamError(w, teams.ErrInvalid)
+		return
+	}
+	available, e := s.accessibleGitHubRepos(r.Context(), user)
+	if e != nil {
+		writeAppError(w, e)
+		return
+	}
+	allowed := map[int64]ghapp.RemoteRepositoryInfo{}
+	for _, rp := range available {
+		if rp.ID > 0 {
+			allowed[rp.ID] = rp
+		}
+	}
+	picked := map[int64]ghapp.RemoteRepositoryInfo{}
+	for _, item := range req.Selected {
+		rp, exists := allowed[item.ID]
+		if !exists || !strings.EqualFold(item.FullName, rp.FullName) {
+			teamError(w, teams.ErrForbidden)
+			return
+		}
+		if rp.InstallationID <= 0 {
+			writeJSON(w, 400, map[string]string{"message": "Install the GitHub App for this repository before scanning"})
+			return
+		}
+		picked[item.ID] = rp
+	}
+	ctx := r.Context()
+	st := s.activeStore()
+	stored, e := st.ListRepositories(ctx)
+	if e != nil {
+		teamError(w, e)
+		return
+	}
+	byID := map[int64]domain.Repository{}
+	for _, rp := range stored {
+		byID[rp.ID] = rp
+	}
+	var scans []ghapp.RemoteRepositoryInfo
+	var newly []int64
+	for id, rp := range picked {
+		owner, e := s.teams.WorkspaceForRepo(ctx, id)
+		if e != nil {
+			teamError(w, e)
+			return
+		}
+		if owner != "" && owner != a.ID {
+			teamError(w, teams.ErrConflict)
+			return
+		}
+		if owner == "" {
+			newly = append(newly, id)
+		}
+		old, exists := byID[id]
+		if old.BackfillStatus != "scanning" && (req.Rescan || !exists || old.BackfillStatus != "completed") {
+			scans = append(scans, rp)
+		}
+	}
+	if len(scans) > 0 && (!s.githubAppLogin() || !s.githubAppConfigured()) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "GitHub App signing credentials are required before scanning repositories. Contact your administrator to finish setup."})
+		return
+	}
+	// This fast check avoids minting installation tokens for work the workspace cannot afford.
+	// BindAndDebit below remains the authoritative atomic check.
+	if int64(len(scans)) > a.Credits {
+		writeJSON(w, http.StatusPaymentRequired, map[string]string{"message": "Insufficient credits"})
+		return
+	}
+	if len(scans) > 0 {
+		if live, ok := s.cfg.GitHub.(*ghapp.LiveGitHubGateway); ok && live != nil {
+			verifyCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			seenInstallations := map[int64]bool{}
+			for _, rp := range scans {
+				if !seenInstallations[rp.InstallationID] {
+					if err := live.VerifyInstallationAccess(verifyCtx, rp.InstallationID); err != nil {
+						writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "GitHub App installation authentication failed. Check the App signing credentials and installation."})
+						return
+					}
+					seenInstallations[rp.InstallationID] = true
+				}
+			}
+		}
+	}
+	key, e := secureTeamKey()
+	if e != nil {
+		teamError(w, e)
+		return
+	}
+	scanIDs := make([]int64, 0, len(scans))
+	for _, rp := range scans {
+		scanIDs = append(scanIDs, rp.ID)
+	}
+	e = s.teams.BindAndDebit(ctx, a.ID, newly, scanIDs, int64(len(scans)), key)
+	if errors.Is(e, teams.ErrInsufficientCredits) {
+		writeJSON(w, http.StatusPaymentRequired, map[string]string{"message": "Insufficient credits"})
+		return
+	}
+	if e != nil {
+		teamError(w, e)
 		return
 	}
 
-	selectedMap := make(map[string]SelectedRepoEntry, len(req.Selected))
-	normalizedSelected := make([]SelectedRepoEntry, 0, len(req.Selected))
-	for _, item := range req.Selected {
-		slug := strings.Trim(strings.TrimSpace(item.FullName), "/")
-		if !reValidOwnerRepo.MatchString(slug) || strings.Contains(slug, "..") {
-			err = apperr.New(apperr.CodeInvalidInput, "web.handleAPIGitHubRepositorySelection", "invalid repository name: "+slug)
-			writeAppError(w, err)
-			return
-		}
-		if s.oauthEnabled() && !s.canSeeOwner(user, slug) {
-			err = apperr.New(apperr.CodeForbidden, "web.handleAPIGitHubRepositorySelection", "you do not have access to "+slug)
-			writeAppError(w, err)
-			return
-		}
-		key := strings.ToLower(slug)
-		if _, dup := selectedMap[key]; dup {
-			continue
-		}
-		item.FullName = slug
-		if item.DefaultBranch == "" {
-			item.DefaultBranch = "main"
-		}
-		selectedMap[key] = item
-		normalizedSelected = append(normalizedSelected, item)
-	}
-
-	st := s.activeStore()
-	existingRepos, _ := st.ListRepositories(ctx)
-	existingByKey := make(map[string]domain.Repository, len(existingRepos))
-	for _, repo := range existingRepos {
-		if isSampleRepository(repo) {
-			continue
-		}
-		existingByKey[strings.ToLower(repo.FullName)] = repo
-		if s.oauthEnabled() && !s.canSeeOwner(user, repo.FullName) {
-			continue
-		}
-		if _, keep := selectedMap[strings.ToLower(repo.FullName)]; !keep && repo.IsEnabled {
-			repo.IsEnabled = false
-			_ = st.UpsertRepository(ctx, repo)
-		}
-	}
-
-	var toSync []SelectedRepoEntry
-	for _, item := range normalizedSelected {
-		owner, _, _ := strings.Cut(item.FullName, "/")
-		if item.InstallationID > 0 {
-			_ = ghapp.EnsureOrgAndInstallation(ctx, st, item.InstallationID, 0, owner, domain.ModeReadOnly)
-		}
-		if !s.billingConfigured() {
-			if _, gErr := st.GetOrganizationByLogin(ctx, owner); gErr != nil {
-				_ = st.UpsertOrganization(ctx, domain.Organization{
-					GitHubOrgID:      stripeOrgID(owner),
-					Login:            owner,
-					Plan:             domain.PlanTeam,
-					DefaultObjective: domain.ObjectiveCostFirst,
-					CreatedAt:        time.Now().UTC(),
-				})
-			} else {
-				_ = st.UpdateOrganizationPlan(ctx, "", owner, domain.PlanTeam)
+	for _, old := range stored {
+		if s.repoInTeam(ctx, a.ID, old.ID) {
+			if _, visible := allowed[old.ID]; visible {
+				if _, keep := picked[old.ID]; !keep && old.IsEnabled {
+					old.IsEnabled = false
+					_ = st.UpsertRepository(ctx, old)
+				}
 			}
 		}
-
-		key := strings.ToLower(item.FullName)
-		if existing, found := existingByKey[key]; found && existing.BackfillStatus == "completed" && !req.Rescan {
-			if !existing.IsEnabled || (item.InstallationID > 0 && existing.InstallationID != item.InstallationID) {
-				existing.IsEnabled = true
-				if item.InstallationID > 0 {
-					existing.InstallationID = item.InstallationID
+	}
+	scanning := map[int64]bool{}
+	for _, rp := range scans {
+		scanning[rp.ID] = true
+	}
+	for id, rp := range picked {
+		if e = ghapp.EnsureOrgAndInstallation(ctx, st, rp.InstallationID, 0, rp.Owner, domain.ModeReadOnly); e != nil {
+			if len(scans) > 0 {
+				for _, scan := range scans {
+					_ = s.teams.FinishScan(context.WithoutCancel(ctx), a.ID, scan.ID, key, true)
 				}
-				_ = st.UpsertRepository(ctx, existing)
 			}
-			continue
+			teamError(w, e)
+			return
 		}
-
-		repoID := item.ID
-		if existing, found := existingByKey[key]; found && existing.ID > 0 {
-			repoID = existing.ID
+		old, exists := byID[id]
+		if !exists {
+			old = domain.Repository{ID: id, Config: domain.DefaultRepoConfig(), CreatedAt: time.Now().UTC()}
 		}
-		if repoID <= 0 {
-			repoID = stripeOrgID(item.FullName)
+		old.FullName = rp.FullName
+		old.InstallationID = rp.InstallationID
+		old.DefaultBranch = rp.DefaultBranch
+		old.IsPrivate = rp.IsPrivate
+		old.IsEnabled = true
+		if scanning[id] {
+			old.BackfillStatus = "scanning"
 		}
-		_ = st.UpsertRepository(ctx, domain.Repository{
-			ID:             repoID,
-			InstallationID: item.InstallationID,
-			FullName:       item.FullName,
-			DefaultBranch:  item.DefaultBranch,
-			IsPrivate:      item.IsPrivate,
-			IsEnabled:      true,
-			BackfillStatus: "scanning",
-			Config:         domain.DefaultRepoConfig(),
-			CreatedAt:      time.Now().UTC(),
-		})
-		item.ID = repoID
-		toSync = append(toSync, item)
-	}
-
-	// Persist checked repositories for this workspace.
-	s.authMu.Lock()
-	s.authState.selectedRepos = append([]SelectedRepoEntry(nil), normalizedSelected...)
-	s.authMu.Unlock()
-	_ = s.savePersistedGitHubAppConfig(func(cfg *persistedGitHubAppConfig) {
-		cfg.SelectedRepos = normalizedSelected
-	})
-
-	userToken := s.userTokenForSession(user)
-	const maxImmediateSync = 3
-	immediate := toSync
-	var deferred []SelectedRepoEntry
-	if len(toSync) > maxImmediateSync {
-		immediate = toSync[:maxImmediateSync]
-		deferred = toSync[maxImmediateSync:]
-	}
-
-	if len(immediate) > 0 {
-		var wg sync.WaitGroup
-		errCh := make(chan error, len(immediate))
-		for _, target := range immediate {
-			wg.Add(1)
-			go func(entry SelectedRepoEntry) {
-				defer wg.Done()
-				owner, name, _ := strings.Cut(entry.FullName, "/")
-				syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				defer cancel()
-				gw := s.gatewayForRepoSync(entry.InstallationID, userToken)
-				orch := ghapp.NewOrchestrator(st, gw, s.cfg.Analyzer, s.cfg.Patcher, nil)
-				if _, sErr := orch.SyncAndAuditRepository(syncCtx, entry.InstallationID, owner, name, true); sErr != nil {
-					slog.Warn("immediate repository sync failed", slog.String("repo", entry.FullName), slog.String("error", sErr.Error()))
-					errCh <- sErr
+		if e = st.UpsertRepository(ctx, old); e != nil {
+			if len(scans) > 0 {
+				for _, scan := range scans {
+					_ = s.teams.FinishScan(context.WithoutCancel(ctx), a.ID, scan.ID, key, true)
 				}
-			}(target)
-		}
-		wg.Wait()
-		close(errCh)
-		if len(toSync) == 1 && len(errCh) == 1 {
-			syncErr := <-errCh
-			err = syncErr
-			writeAppError(w, syncErr)
+			}
+			teamError(w, e)
 			return
 		}
 	}
-
-	for _, entry := range deferred {
-		owner, name, _ := strings.Cut(entry.FullName, "/")
-		if s.cfg.Queue != nil && entry.InstallationID > 0 {
-			_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobRepoBackfillAndAudit, entry.InstallationID, BackfillJobPayload{
-				InstallationID: entry.InstallationID,
-				Owner:          owner,
-				Repo:           name,
-			}, 0)
-		} else {
-			go func(item SelectedRepoEntry, tok string) {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-				defer cancel()
-				o, n, _ := strings.Cut(item.FullName, "/")
-				gw := s.gatewayForRepoSync(item.InstallationID, tok)
-				orch := ghapp.NewOrchestrator(st, gw, s.cfg.Analyzer, s.cfg.Patcher, nil)
-				_, _ = orch.SyncAndAuditRepository(bgCtx, item.InstallationID, o, n, true)
-			}(entry, userToken)
+	if s.cfg.Queue != nil {
+		for _, rp := range scans {
+			payload := BackfillJobPayload{WorkspaceID: a.ID, RepoID: rp.ID, ChargeKey: key, InstallationID: rp.InstallationID, Owner: rp.Owner, Repo: rp.Name}
+			if _, enqueueErr := s.cfg.Queue.Enqueue(ctx, queue.JobRepoBackfillAndAudit, rp.InstallationID, payload, 0); enqueueErr != nil {
+				if record, getErr := st.GetRepository(context.WithoutCancel(ctx), rp.ID); getErr == nil {
+					record.BackfillStatus = "failed"
+					_ = st.UpsertRepository(context.WithoutCancel(ctx), record)
+				}
+				_ = s.teams.FinishScan(context.WithoutCancel(ctx), a.ID, rp.ID, key, true)
+			}
 		}
+		writeJSON(w, 200, s.buildDashboardSnapshot(r))
+		return
 	}
-
-	writeJSON(w, http.StatusOK, s.buildDashboardSnapshot(r))
+	for index, rp := range scans {
+		gw := s.gatewayForRepoSync(rp.InstallationID, s.userTokenForSession(user))
+		orch := ghapp.NewOrchestrator(st, ghapp.WithRepositoryIdentity(gw, rp.ID), s.cfg.Analyzer, s.cfg.Patcher, nil)
+		if _, e = orch.SyncAndAuditRepository(ctx, rp.InstallationID, rp.Owner, rp.Name, true); e != nil {
+			for _, failed := range scans[index:] {
+				if record, getErr := st.GetRepository(ctx, failed.ID); getErr == nil {
+					record.BackfillStatus = "failed"
+					_ = st.UpsertRepository(ctx, record)
+				}
+			}
+			for _, scan := range scans[index:] {
+				_ = s.teams.FinishScan(context.WithoutCancel(ctx), a.ID, scan.ID, key, true)
+			}
+			writeAppError(w, e)
+			return
+		}
+		_ = s.teams.FinishScan(context.WithoutCancel(ctx), a.ID, rp.ID, key, false)
+	}
+	writeJSON(w, 200, s.buildDashboardSnapshot(r))
 }
 
 func (s *Server) gatewayForRepoSync(installationID int64, userToken string) ghapp.GitHubGateway {
@@ -947,8 +646,8 @@ func fetchUserInstallations(ctx context.Context, apiBase, userToken string) ([]g
 	}
 	var payload struct {
 		Installations []struct {
-			ID          int64  `json:"id"`
-			SuspendedAt *any   `json:"suspended_at"`
+			ID          int64 `json:"id"`
+			SuspendedAt *any  `json:"suspended_at"`
 			Account     struct {
 				ID        int64  `json:"id"`
 				Login     string `json:"login"`

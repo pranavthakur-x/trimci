@@ -8,7 +8,7 @@ import { cacheSentence, findRepo } from "@/lib/format";
 
 export default function RepoCachePage() {
   const params = useParams<{ owner: string; repo: string }>();
-  const { dashboard, error, loading, showToast } = useWorkspace();
+  const { dashboard, error, loading } = useWorkspace();
   if (loading || !dashboard)
     return (
       <div className="page-body">
@@ -44,27 +44,6 @@ export default function RepoCachePage() {
           <AnimatedMeter pct={pct} warn={rv.near_ten_gb_cliff} large showCliff />
           <p className={`cache-copy${rv.near_ten_gb_cliff ? " is-warn" : ""}`}>{cacheSentence(rv)}</p>
         </div>
-        <details className="card snippet-card">
-          <summary>Runner stats snippet</summary>
-          <div className="snippet-inner">
-            <p>Add these steps to a workflow if you want CPU and memory readings from the runner.</p>
-            <textarea className="snippet-box" readOnly value={dashboard.probe_snippet_yaml || ""} />
-            <p>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  void navigator.clipboard.writeText(dashboard.probe_snippet_yaml || "").then(
-                    () => showToast("Copied"),
-                    () => showToast("Could not copy"),
-                  );
-                }}
-              >
-                Copy snippet
-              </button>
-            </p>
-          </div>
-        </details>
       </div>
     </>
   );

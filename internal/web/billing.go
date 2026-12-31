@@ -1,118 +1,88 @@
 package web
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/trimci/trimci/internal/teams"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 
-	"github.com/trimci/trimci/internal/apperr"
-	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/guard"
 )
 
+func creditPackSize() int64 {
+	n, e := strconv.ParseInt(os.Getenv("TRIMCI_CREDIT_PACK_SIZE"), 10, 64)
+	if e != nil || n <= 0 {
+		return 100
+	}
+	return n
+}
+func (s *Server) creditMetadata(workspace string, amount int64) string {
+	h := hmac.New(sha256.New, []byte(s.cfg.StripeWebhookSecret))
+	fmt.Fprintf(h, "%s:%d", workspace, amount)
+	return hex.EncodeToString(h.Sum(nil))
+}
 func (s *Server) handleBillingCheckout(w http.ResponseWriter, r *http.Request) {
 	if !guard.VerifySameOriginBrowserPOST(r) {
-		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleBillingCheckout", "cross-origin POST rejected"))
+		teamError(w, teams.ErrForbidden)
 		return
 	}
-	user, ok := s.requireUser(w, r)
-	if !ok {
+	a, e := s.teamAccess(r)
+	if e != nil {
+		teamError(w, e)
 		return
 	}
-	if strings.TrimSpace(s.cfg.StripeSecretKey) == "" {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleBillingCheckout", "billing is not configured"))
+	if a.Role != "owner" && a.Role != "admin" {
+		teamError(w, teams.ErrForbidden)
+		return
+	}
+	if !s.billingConfigured() {
+		teamError(w, teams.ErrInvalid)
 		return
 	}
 	var req struct {
-		Plan  string `json:"plan"`
-		Login string `json:"login"`
+		Plan string `json:"plan"`
 	}
-	raw, _ := io.ReadAll(io.LimitReader(r.Body, 8*1024))
-	_ = json.Unmarshal(raw, &req)
-	plan := domain.PlanTier(strings.ToLower(strings.TrimSpace(req.Plan)))
-	if plan != domain.PlanPro && plan != domain.PlanTeam {
-		plan = domain.PlanPro
-	}
-	price := s.cfg.StripePricePro
-	if plan == domain.PlanTeam {
-		price = s.cfg.StripePriceTeam
-	}
-	if strings.TrimSpace(price) == "" {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleBillingCheckout", "billing price is not configured"))
+	if !teamRead(w, r, &req) {
 		return
 	}
-	login := strings.TrimSpace(req.Login)
-	if login == "" {
-		login = user.Login
-	}
-	if s.oauthEnabled() && !s.canSeeOwner(user, login+"/x") {
-		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleBillingCheckout", "you cannot bill that organization"))
+	if req.Plan != "credits" {
+		teamError(w, teams.ErrInvalid)
 		return
 	}
 	base := strings.TrimRight(s.cfg.PublicBaseURL, "/")
 	if base == "" {
-		base = "http://" + r.Host
+		base = s.externalBaseURL(r)
 	}
-	form := url.Values{}
-	form.Set("mode", "subscription")
-	form.Set("success_url", base+"/?billing=success")
-	form.Set("cancel_url", base+"/?billing=cancel")
-	form.Set("line_items[0][price]", price)
-	form.Set("line_items[0][quantity]", "1")
-	form.Set("metadata[github_org_login]", login)
-	form.Set("metadata[plan_tier]", string(plan))
-	form.Set("subscription_data[metadata][github_org_login]", login)
-	form.Set("subscription_data[metadata][plan_tier]", string(plan))
-
-	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://api.stripe.com/v1/checkout/sessions", strings.NewReader(form.Encode()))
-	if err != nil {
-		writeAppError(w, err)
+	amount := creditPackSize()
+	form := url.Values{"mode": {"payment"}, "success_url": {base + "/settings?billing=success"}, "cancel_url": {base + "/settings?billing=cancel"}, "line_items[0][price]": {s.cfg.StripePriceCredits}, "line_items[0][quantity]": {"1"}, "metadata[workspace_id]": {a.ID}, "metadata[credits]": {strconv.FormatInt(amount, 10)}, "metadata[signature]": {s.creditMetadata(a.ID, amount)}}
+	httpReq, e := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://api.stripe.com/v1/checkout/sessions", strings.NewReader(form.Encode()))
+	if e != nil {
+		teamError(w, e)
 		return
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+s.cfg.StripeSecretKey)
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		writeAppError(w, apperr.New(apperr.CodeInternal, "web.handleBillingCheckout", "stripe checkout failed"))
+	resp, e := http.DefaultClient.Do(httpReq)
+	if e != nil {
+		teamError(w, e)
 		return
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var out struct {
 		URL string `json:"url"`
 	}
-	if resp.StatusCode >= 300 || json.Unmarshal(body, &out) != nil || out.URL == "" {
-		writeAppError(w, apperr.New(apperr.CodeInternal, "web.handleBillingCheckout", "stripe checkout failed"))
+	if resp.StatusCode >= 300 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out) != nil || out.URL == "" {
+		teamError(w, errors.New("stripe checkout failed"))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"url": out.URL})
-}
-
-func (s *Server) privateRepoLimitReached(r *http.Request, owner string, addingPrivate bool) bool {
-	if !addingPrivate {
-		return false
-	}
-	st := s.activeStore()
-	org, err := st.GetOrganizationByLogin(r.Context(), owner)
-	plan := domain.PlanFree
-	if err == nil && org.Plan.IsValid() {
-		plan = org.Plan
-	}
-	limit := plan.MaxPrivateRepos()
-	if limit < 0 {
-		return false
-	}
-	repos, _ := st.ListRepositories(r.Context())
-	count := 0
-	for _, repo := range repos {
-		if !repo.IsPrivate || !repo.IsEnabled {
-			continue
-		}
-		if parts := strings.SplitN(repo.FullName, "/", 2); len(parts) == 2 && strings.EqualFold(parts[0], owner) {
-			count++
-		}
-	}
-	return count >= limit
+	writeJSON(w, 200, map[string]string{"url": out.URL})
 }

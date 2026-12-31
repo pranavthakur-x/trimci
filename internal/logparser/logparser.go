@@ -38,6 +38,9 @@ var (
 	reCacheSizeMB   = regexp.MustCompile(`Cache Size:\s*~?(\d+)\s*MB`)
 	reCacheLimitErr = regexp.MustCompile(`(?i)(Cache service responded with 400|Quota exceeded|Cache is read-only|Unable to reserve cache with key.*limit)`)
 	reDockerHit     = regexp.MustCompile(`importing cache manifest from gha`)
+	reGoFailure     = regexp.MustCompile(`--- FAIL: (Test[A-Za-z0-9_]+(?:/[A-Za-z0-9_.-]+)*)`)
+	rePyFailure     = regexp.MustCompile(`(?:^|\s)FAILED ([A-Za-z0-9_./-]+\.py::[A-Za-z0-9_:.\[\]-]+)`)
+	reSourceLine    = regexp.MustCompile(`(?:[A-Za-z0-9_./-]+\.(?:go|py)):(\d{1,7}):`)
 	reProbeFooter   = regexp.MustCompile(`TRIMCI_METRICS=(\{[^\r\n]+\})`)
 )
 
@@ -53,6 +56,7 @@ type LogContext struct {
 // ParseResult contains structured signals extracted in-memory from a job or run log stream.
 // Raw log text is never retained.
 type ParseResult struct {
+	Signals           []domain.LogSignals
 	CacheEvents       []domain.CacheEvent
 	Probe             *domain.ProbeMetrics
 	ColdInstallSawRun bool
@@ -100,6 +104,50 @@ func ParseRawLogStream(ctx context.Context, r io.Reader, meta LogContext) (res P
 			continue
 		}
 
+		// Capture only restricted test identifiers and numeric source positions, never log text.
+		if len(res.Signals) < 20 {
+			category := ""
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "operation timed out") || strings.Contains(lower, "job has exceeded the maximum execution time") {
+				category = "timeout"
+			} else if strings.Contains(lower, "could not resolve host") || strings.Contains(lower, "temporary failure in name resolution") {
+				category = "network"
+			}
+			if category != "" {
+				found := false
+				for _, sig := range res.Signals {
+					if sig.Category == category {
+						found = true
+					}
+				}
+				if !found {
+					res.Signals = append(res.Signals, domain.LogSignals{Category: category})
+				}
+			}
+		}
+		if len(res.Signals) < 20 {
+			test := ""
+			if m := reGoFailure.FindStringSubmatch(line); len(m) == 2 {
+				test = m[1]
+			}
+			if m := rePyFailure.FindStringSubmatch(line); len(m) == 2 {
+				test = m[1]
+			}
+			if test != "" && len(test) <= 180 && guard.ScrubSecretsAndPII(test) == test {
+				duplicate := false
+				for _, v := range res.Signals {
+					if v.Test == test {
+						duplicate = true
+					}
+				}
+				if !duplicate {
+					res.Signals = append(res.Signals, domain.LogSignals{Category: "test_failure", Test: test})
+				}
+			}
+			if m := reSourceLine.FindStringSubmatch(line); len(m) == 2 && len(res.Signals) > 0 && res.Signals[len(res.Signals)-1].Line == 0 {
+				res.Signals[len(res.Signals)-1].Line, _ = strconv.Atoi(m[1])
+			}
+		}
 		// Fast-path prefilter: skip regex engine completely on the 99.9% of log lines without target tokens!
 		hasCacheWord := strings.Contains(line, "Cache") || strings.Contains(line, "cache") || strings.Contains(line, "Quota")
 		if hasCacheWord {
@@ -110,12 +158,14 @@ func ParseRawLogStream(ctx context.Context, r io.Reader, meta LogContext) (res P
 			}
 
 			if m := reExactHit.FindStringSubmatch(line); len(m) == 2 {
+				res.Signals = recordCacheHit(res.Signals)
 				res.CacheEvents = append(res.CacheEvents, newCacheEvent(meta, currentStep, domain.CacheExactHit, m[1], pendingSizeMB))
 				pendingSizeMB = 0
 				continue
 			}
 
 			if m := reRestoreHit.FindStringSubmatch(line); len(m) == 2 {
+				res.Signals = recordCacheHit(res.Signals)
 				keyPrefix := sanitizeKeyPrefix(m[1])
 				res.CacheEvents = appendOrDedupeRestore(res.CacheEvents, newCacheEvent(meta, currentStep, domain.CacheRestoreHit, keyPrefix, pendingSizeMB))
 				pendingSizeMB = 0
@@ -240,6 +290,21 @@ func ParseZipArchive(ctx context.Context, zipBytes []byte, baseMeta LogContext) 
 		}
 
 		res.CacheEvents = append(res.CacheEvents, subRes.CacheEvents...)
+		for _, signal := range subRes.Signals {
+			if len(res.Signals) >= 20 {
+				break
+			}
+			duplicate := false
+			for _, existing := range res.Signals {
+				if existing == signal {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				res.Signals = append(res.Signals, signal)
+			}
+		}
 		if subRes.Probe != nil {
 			res.Probe = subRes.Probe
 		}
@@ -381,4 +446,16 @@ func (b *byteCounterReader) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
 	b.n += int64(n)
 	return n, err
+}
+
+func recordCacheHit(signals []domain.LogSignals) []domain.LogSignals {
+	for _, s := range signals {
+		if s.CacheHit {
+			return signals
+		}
+	}
+	if len(signals) < 20 {
+		return append(signals, domain.LogSignals{Category: "cache", CacheHit: true})
+	}
+	return signals
 }

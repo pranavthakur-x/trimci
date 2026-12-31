@@ -15,76 +15,6 @@ import (
 )
 
 // ============================================================================
-// Rule 1: CONCURRENCY_CANCEL
-// ============================================================================
-
-type concurrencyCancelRule struct{}
-
-func (r *concurrencyCancelRule) ID() domain.RuleID { return domain.RuleConcurrencyCancel }
-
-func (r *concurrencyCancelRule) Detect(ctx context.Context, in *AnalysisInput) ([]domain.Finding, error) {
-	pw := in.Parsed
-	wf := pw.Workflow
-	if !pw.HasEvent("pull_request") {
-		return nil, nil
-	}
-	// Edge Case #3: Never attach cancel-in-progress to Terraform / deploy / release workflows!
-	if workflowHasStatefulDeploy(pw) || isReleaseOrAuditWorkflow(in.Workflow.Path, pw) {
-		return nil, nil
-	}
-	if wf.Concurrency != nil && wf.Concurrency.CancelInProgress != nil &&
-		(wf.Concurrency.CancelInProgress.Value || wf.Concurrency.CancelInProgress.Expression != nil) {
-		return nil, nil
-	}
-
-	// If every job defines its own concurrency block with cancellation, skip.
-	allJobsCovered := len(wf.Jobs) > 0
-	for _, j := range wf.Jobs {
-		if j == nil || j.Concurrency == nil || j.Concurrency.CancelInProgress == nil ||
-			(!j.Concurrency.CancelInProgress.Value && j.Concurrency.CancelInProgress.Expression == nil) {
-			allJobsCovered = false
-			break
-		}
-	}
-	if allJobsCovered {
-		return nil, nil
-	}
-
-	replay := pricing.SimulateConcurrencyCancellation(ctx, in.Runs, in.JobsByRun, in.Repo.DefaultBranch, in.ObservationDays)
-
-	confidence := domain.ConfidenceHigh
-	monthlyUSD := replay.MonthlySavingsUSD
-	monthlyMins := replay.MonthlyMinsSaved
-	summary := fmt.Sprintf("%d superseded PR workflow runs overlapped in the last %d days.", replay.SupersededRunsCount, in.ObservationDays)
-
-	if len(in.Runs) == 0 {
-		confidence = domain.ConfidenceMedium
-		summary = "Static audit: workflow triggers on pull_request without concurrency cancellation."
-	} else if replay.SupersededRunsCount == 0 {
-		return nil, nil
-	}
-
-	// Edge Case #2: If repo uses merge_group, cancel-in-progress is strictly scoped to pull_request event!
-	return []domain.Finding{{
-		Confidence:           confidence,
-		EstMonthlySavingsUSD: monthlyUSD,
-		EstMonthlyMinsSaved:  monthlyMins,
-		Title:                "Cancel superseded PR runs via safe concurrency group",
-		Rationale:            "Rapid commits pushed to an open PR keep obsolete CI runs burning compute. Scoping cancel-in-progress strictly to pull_request protects main deploys and merge_group trains.",
-		Evidence: domain.Evidence{
-			ObservationDays:     in.ObservationDays,
-			SampledRunsCount:    len(in.Runs),
-			EvidenceRunIDs:      replay.EvidenceRunIDs,
-			SupersededRunsCount: replay.SupersededRunsCount,
-			Summary:             summary,
-		},
-		Patch: domain.PatchSpec{
-			RuleID: domain.RuleConcurrencyCancel,
-		},
-	}}, nil
-}
-
-// ============================================================================
 // Rule 2: DUPLICATE_PUSH_PR_TRIGGER
 // ============================================================================
 
@@ -470,6 +400,7 @@ func detectUncachedSetupOrInstall(pw *astutil.ParsedWorkflow, jobID string, job 
 		return "", -1, "", false
 	}
 
+	// setup-go v4+ caches by default. Respect an explicit opt-out.
 	pnpmSetupIdx := -1
 	corepackIdx := -1
 	setupActions := make(map[string]int) // "node"|"python"|"go"|"java" -> step index
@@ -487,8 +418,6 @@ func detectUncachedSetupOrInstall(pw *astutil.ParsedWorkflow, jobID string, job 
 				setupActions["node"] = idx
 			case strings.HasPrefix(u, "actions/setup-python@v5") || strings.HasPrefix(u, "actions/setup-python@v4"):
 				setupActions["python"] = idx
-			case strings.HasPrefix(u, "actions/setup-go@v5") || strings.HasPrefix(u, "actions/setup-go@v4"):
-				setupActions["go"] = idx
 			case strings.HasPrefix(u, "actions/setup-java@v4"):
 				setupActions["java"] = idx
 			}
@@ -537,12 +466,7 @@ func detectUncachedSetupOrInstall(pw *astutil.ParsedWorkflow, jobID string, job 
 						return "poetry", idx, "poetry.lock", true
 					}
 				}
-			case "go":
-				if len(c.Args) > 0 && (c.Args[0] == "build" || c.Args[0] == "test" || c.Args[0] == "mod") {
-					if idx, hasSetup := setupActions["go"]; hasSetup && repoHasLockfile(repo, "go.sum", true) {
-						return "go", idx, "go.sum", true
-					}
-				}
+
 			}
 		}
 	}

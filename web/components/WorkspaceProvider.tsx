@@ -1,6 +1,14 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { usePathname } from "next/navigation";
 import { api } from "@/lib/api";
 import type { Dashboard, Session } from "@/lib/types";
@@ -12,12 +20,16 @@ type WorkspaceState = {
   error: string;
   toast: string;
   refresh: () => Promise<void>;
+  refreshSession: () => Promise<void>;
   setDashboard: (dash: Dashboard) => void;
   showToast: (msg: string) => void;
 };
 
 const emptySession: Session = {
-  oauth_required: false,
+  workspaces: [],
+  workspace: null,
+  verified_email: false,
+  credit_pack_size: 0,
   signed_in: false,
   login: "",
   orgs: [],
@@ -29,13 +41,18 @@ const WorkspaceContext = createContext<WorkspaceState | null>(null);
 
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const path = usePathname();
-  const isMarketingOrAuth = path === "/" || path === "/login" || path === "/register";
+  const isMarketingOrAuth =
+    path === "/" ||
+    path === "/login" ||
+    path === "/join";
   const needsDashboard = !isMarketingOrAuth;
   const [session, setSession] = useState<Session>(emptySession);
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
+  const activeRefresh = useRef<AbortController | null>(null);
+  const refreshedScope = useRef<boolean | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -43,13 +60,26 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refresh = useCallback(async () => {
+    activeRefresh.current?.abort();
+    const controller = new AbortController();
+    activeRefresh.current = controller;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 8000);
     setLoading(true);
     setError("");
+    setDashboard(null);
     try {
-      const nextSession = await api<Session>("/api/v1/session");
+      const nextSession = await api<Session>("/api/v1/session", {
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+      if (controller.signal.aborted) return;
       setSession(nextSession);
       if (!needsDashboard) return;
-      if (nextSession.oauth_required && !nextSession.signed_in) {
+      if (!nextSession.signed_in || !nextSession.workspace) {
         setDashboard({
           realized_monthly_usd: 0,
           pending_monthly_usd: 0,
@@ -59,26 +89,67 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           findings: [],
           prs: [],
           realized_savings: [],
-          probe_snippet_yaml: "",
         });
         return;
       }
-      const dash = await api<Dashboard>("/api/v1/dashboard");
-      setDashboard(dash);
+      const dash = await api<Dashboard>("/api/v1/dashboard", {
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) setDashboard(dash);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load repositories");
+      if (
+        activeRefresh.current === controller &&
+        (!controller.signal.aborted || timedOut)
+      ) {
+        setError(
+          timedOut
+            ? "Session request timed out"
+            : err instanceof Error
+              ? err.message
+              : "Could not load repositories",
+        );
+      }
     } finally {
-      setLoading(false);
+      window.clearTimeout(timer);
+      if (activeRefresh.current === controller) {
+        activeRefresh.current = null;
+        setLoading(false);
+      }
     }
   }, [needsDashboard]);
 
+  const refreshSession = useCallback(async () => {
+    setSession(await api<Session>("/api/v1/session"));
+  }, []);
+
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    const onRefresh = () => {
+      void refreshSession();
+    };
+    window.addEventListener("workspace:refresh", onRefresh);
+    return () => window.removeEventListener("workspace:refresh", onRefresh);
+  }, [refreshSession]);
+
+  useEffect(() => {
+    if (refreshedScope.current !== needsDashboard) {
+      refreshedScope.current = needsDashboard;
+      void refresh();
+    }
+    return () => {
+      const pending = activeRefresh.current;
+      if (pending) {
+        activeRefresh.current = null;
+        refreshedScope.current = null;
+        pending.abort();
+      }
+    };
+  }, [refresh, path, needsDashboard]);
 
   const hasScanningRepo = Boolean(
     needsDashboard &&
-      dashboard?.repositories?.some((rv) => !rv.is_sample && rv.repository.backfill_status === "scanning"),
+    dashboard?.repositories?.some(
+      (rv) => rv.repository.backfill_status === "scanning",
+    ),
   );
 
   useEffect(() => {
@@ -95,15 +166,40 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, [hasScanningRepo]);
 
   const value = useMemo(
-    () => ({ session, dashboard, loading, error, toast, refresh, setDashboard, showToast }),
-    [session, dashboard, loading, error, toast, refresh, setDashboard, showToast],
+    () => ({
+      session,
+      dashboard,
+      loading,
+      error,
+      toast,
+      refresh,
+      refreshSession,
+      setDashboard,
+      showToast,
+    }),
+    [
+      session,
+      dashboard,
+      loading,
+      error,
+      toast,
+      refresh,
+      refreshSession,
+      setDashboard,
+      showToast,
+    ],
   );
 
-  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+  return (
+    <WorkspaceContext.Provider value={value}>
+      {children}
+    </WorkspaceContext.Provider>
+  );
 }
 
 export function useWorkspace() {
   const ctx = useContext(WorkspaceContext);
-  if (!ctx) throw new Error("useWorkspace must be used within WorkspaceProvider");
+  if (!ctx)
+    throw new Error("useWorkspace must be used within WorkspaceProvider");
   return ctx;
 }

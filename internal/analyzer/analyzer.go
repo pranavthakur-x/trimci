@@ -184,7 +184,9 @@ func (e *Engine) Analyze(ctx context.Context, in *AnalysisInput) (findings []dom
 		for _, f := range found {
 			// Enforce repository noise floor unless IncludeBelowFloor is requested for full audit display
 			// or repo is public (where dollar rate on standard runners is $0, so we check >= 60 min/mo).
-			if !in.IncludeBelowFloor {
+			// Overlaps are read-only evidence, never candidates for automated work.
+			observed := ruleID == domain.RuleConcurrencyCancel && f.Evidence.SupersededRunsCount > 0
+			if !in.IncludeBelowFloor && !observed {
 				meetsUSD := f.EstMonthlySavingsUSD >= in.Repo.Config.MinMonthlySavingsUSD
 				meetsPublicMins := !in.Repo.IsPrivate && f.EstMonthlyMinsSaved >= 60
 				meetsSpeedGoal := in.Repo.Config.Objective != domain.ObjectiveCostFirst && f.EstPRLatencySavedSec >= 120

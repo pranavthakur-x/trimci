@@ -2,6 +2,7 @@ package ghapp_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -168,17 +169,17 @@ jobs:
 		},
 	}
 
-	// Six overlapping pairs, so runner savings and cancellation both clear the floor.
+	// Six overlapping pairs. Only runner savings should be eligible for automation.
 	for i := 0; i < 12; i++ {
 		start := now.Add(-20 * time.Hour).Add(time.Duration(i) * time.Minute)
 		end := start.Add(4 * time.Minute)
 		id := int64(i + 1)
 		fakeGH.runs = append(fakeGH.runs, domain.WorkflowRun{
-			ID: id, RepoID: 555, WorkflowPath: fakeGH.workflows[0].Path, Event: "pull_request", HeadBranch: "feature", PRNumber: i/2 + 1,
+			ID: id, RepoID: 555, RunAttempt: 1, HeadSHA: fmt.Sprintf("head-%d", i), WorkflowPath: fakeGH.workflows[0].Path, Event: "pull_request", HeadBranch: "feature", PRNumber: i/2 + 1,
 			CreatedAt: start, StartedAt: start, CompletedAt: end, Conclusion: "success",
 		})
 		fakeGH.jobs = append(fakeGH.jobs, domain.WorkflowJob{
-			ID: id + 100, RepoID: 555, RunID: id, Name: "lint", RunnerLabels: []string{"macos-latest"}, StartedAt: start, CompletedAt: end, Conclusion: "success",
+			ID: id + 100, RepoID: 555, RunAttempt: 1, RunID: id, Name: "lint", RunnerLabels: []string{"macos-latest"}, StartedAt: start, CompletedAt: end, Conclusion: "success",
 		})
 	}
 
@@ -191,6 +192,15 @@ jobs:
 	}
 	if len(res.Findings) < 2 {
 		t.Fatalf("expected >=2 findings, got %d", len(res.Findings))
+	}
+	var observation *domain.Finding
+	for i := range res.Findings {
+		if res.Findings[i].RuleID == domain.RuleConcurrencyCancel {
+			observation = &res.Findings[i]
+		}
+	}
+	if observation == nil || observation.Evidence.Replay == nil || observation.Evidence.Replay.Overlaps != 6 || observation.UnifiedDiffPreview != "" || observation.Status != domain.FindingOpen || strings.Contains(fakeGH.issueBody, observation.ID) {
+		t.Fatalf("mixed event observation escaped into automation or missing: %+v", observation)
 	}
 	// MaxOpenPRs=1 must cap Auto-PRs at exactly 1 silent Draft PR!
 	if len(res.OpenedDraftPRs) != 1 || len(fakeGH.openedPRs) != 1 {
@@ -211,8 +221,8 @@ jobs:
 	if bErr != nil {
 		t.Fatalf("benchmark eval error: %v", bErr)
 	}
-	if act != benchmark.ActionPromoteReadyForReview || len(fakeGH.promotedPRNums) != 1 || fakeGH.promotedPRNums[0] != openedPR.GitHubPRNumber {
-		t.Fatalf("expected Draft PR #%d promoted Ready for Review, got action=%s promoted=%v", openedPR.GitHubPRNumber, act, fakeGH.promotedPRNums)
+	if act != benchmark.ActionWait || len(fakeGH.promotedPRNums) != 0 {
+		t.Fatalf("expected unverifiable Draft PR #%d to remain draft, got action=%s promoted=%v", openedPR.GitHubPRNumber, act, fakeGH.promotedPRNums)
 	}
 
 	// 3. Developer ticks `- [x] Snooze this optimization for 30 days` inside the PR body -> closes PR cleanly!
@@ -305,8 +315,8 @@ func TestOrchestrator_MacSwapAndCacheSecondPass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mac swap benchmark error: %v", err)
 	}
-	if act != "promote_ready_for_review" {
-		t.Fatalf("expected macOS to Linux swap to promote, got %s", act)
+	if act != "wait" {
+		t.Fatalf("expected missing evidence to keep draft, got %s", act)
 	}
 
 	cache, err := st.UpsertFinding(ctx, domain.Finding{
@@ -324,7 +334,7 @@ func TestOrchestrator_MacSwapAndCacheSecondPass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cache pass 1 error: %v", err)
 	}
-	if act != "trigger_single_workflow_warm_rerun" || len(fakeGH.rerunIDs) != 1 {
-		t.Fatalf("expected cache fix to request a warm second run, got action=%s reruns=%v", act, fakeGH.rerunIDs)
+	if act != "wait" || len(fakeGH.rerunIDs) != 0 {
+		t.Fatalf("expected missing identity to keep draft, got action=%s reruns=%v", act, fakeGH.rerunIDs)
 	}
 }

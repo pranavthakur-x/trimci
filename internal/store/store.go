@@ -19,6 +19,7 @@ type Store interface {
 
 	// Webhook Idempotency
 	ClaimWebhookDelivery(ctx context.Context, deliveryID, eventType string) (firstTime bool, err error)
+	ReleaseWebhookDelivery(ctx context.Context, deliveryID string) error
 
 	// Organizations & Installations
 	UpsertOrganization(ctx context.Context, org domain.Organization) error
@@ -35,6 +36,7 @@ type Store interface {
 	GetRepository(ctx context.Context, repoID int64) (domain.Repository, error)
 	ListRepositories(ctx context.Context) ([]domain.Repository, error)
 	UpsertWorkflowFile(ctx context.Context, wf domain.WorkflowFile) error
+	ReplaceWorkflowFiles(ctx context.Context, repoID int64, files []domain.WorkflowFile) error
 	ListWorkflowFiles(ctx context.Context, repoID int64) ([]domain.WorkflowFile, error)
 
 	// Telemetry & Cache Intelligence

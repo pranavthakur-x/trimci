@@ -87,37 +87,78 @@ func TestWholeMinuteRoundingAndClockSkewEdgeCases(t *testing.T) {
 	}
 }
 
-func TestSimulateConcurrencyCancellation_ProtectsMainAndMergeQueue(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+func replayFixture() ([]domain.WorkflowRun, map[int64][]domain.WorkflowJob) {
+	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	run := domain.WorkflowRun{ID: 101, RepoID: 7, WorkflowID: 9, WorkflowPath: "ci.yml", RunAttempt: 1, Event: "pull_request", PRNumber: 42, HeadSHA: "a", HeadBranch: "feature", CreatedAt: start, CompletedAt: start.Add(10 * time.Minute), Status: "completed", Conclusion: "success"}
+	next := run
+	next.ID, next.HeadSHA = 102, "b"
+	next.CreatedAt = start.Add(2 * time.Minute)
+	next.CompletedAt = next.CreatedAt.Add(10 * time.Minute)
+	job := domain.WorkflowJob{ID: 1, RepoID: 7, WorkflowID: 9, RunID: 101, RunAttempt: 1, Name: "test", Status: "completed", Conclusion: "success", StartedAt: start, CompletedAt: run.CompletedAt}
+	return []domain.WorkflowRun{run, next}, map[int64][]domain.WorkflowJob{101: {job}}
+}
 
-	runs := []domain.WorkflowRun{
-		// Superseded PR #42 run: runs 12:00 -> 12:10, superseded at 12:02 (saves 8 mins!)
-		{ID: 101, Event: "pull_request", PRNumber: 42, HeadBranch: "feat-a", CreatedAt: base, CompletedAt: base.Add(10 * time.Minute)},
-		{ID: 102, Event: "pull_request", PRNumber: 42, HeadBranch: "feat-a", CreatedAt: base.Add(2 * time.Minute), CompletedAt: base.Add(12 * time.Minute)},
-
-		// Overlapping main branch push runs MUST NEVER be counted as cancellable!
-		{ID: 201, Event: "push", HeadBranch: "main", CreatedAt: base, CompletedAt: base.Add(10 * time.Minute)},
-		{ID: 202, Event: "push", HeadBranch: "main", CreatedAt: base.Add(1 * time.Minute), CompletedAt: base.Add(11 * time.Minute)},
-
-		// Overlapping merge_group runs MUST NEVER be counted as cancellable!
-		{ID: 301, Event: "merge_group", HeadBranch: "gh-readonly-queue/main/pr-1", CreatedAt: base, CompletedAt: base.Add(10 * time.Minute)},
-		{ID: 302, Event: "merge_group", HeadBranch: "gh-readonly-queue/main/pr-1", CreatedAt: base.Add(1 * time.Minute), CompletedAt: base.Add(11 * time.Minute)},
+func TestReplayOnlySamePRFirstAttempts(t *testing.T) {
+	for _, event := range []string{"push", "workflow_dispatch", "pull_request_target", "merge_group", "schedule", "release", "pull_request"} {
+		runs, jobs := replayFixture()
+		for i := range runs {
+			runs[i].Event = event
+			if event != "pull_request" {
+				runs[i].PRNumber = 0
+			}
+		}
+		got := pricing.SimulateConcurrencyCancellation(context.Background(), runs, jobs)
+		if (got.Overlaps == 1) != (event == "pull_request") {
+			t.Errorf("%s: %d superseded", event, got.Overlaps)
+		}
 	}
-
-	jobsByRun := map[int64][]domain.WorkflowJob{
-		101: {{ID: 1, RunID: 101, StartedAt: base, CompletedAt: base.Add(10 * time.Minute), RatePerMinUSD: 0.012}},
-		201: {{ID: 2, RunID: 201, StartedAt: base, CompletedAt: base.Add(10 * time.Minute), RatePerMinUSD: 0.062}},
-		301: {{ID: 3, RunID: 301, StartedAt: base, CompletedAt: base.Add(10 * time.Minute), RatePerMinUSD: 0.062}},
+}
+func TestReplayOverlapAndRounding(t *testing.T) {
+	for _, tc := range []struct{ duration, cutoff, seconds, minutes int }{{600, 120, 480, 8}, {119, 90, 29, 0}, {120, 120, 0, 0}} {
+		runs, jobs := replayFixture()
+		start := runs[0].CreatedAt
+		jobs[101][0].CompletedAt = start.Add(time.Duration(tc.duration) * time.Second)
+		runs[1].CreatedAt = start.Add(time.Duration(tc.cutoff) * time.Second)
+		got := pricing.SimulateConcurrencyCancellation(context.Background(), runs, jobs)
+		if got.Seconds != tc.seconds || (tc.seconds > 0 && (got.Overlaps != 1 || got.RoundedMinutes == nil || *got.RoundedMinutes != tc.minutes || got.Pairs[0].OlderID != 101 || got.Pairs[0].NewerID != 102)) {
+			t.Fatalf("%+v: %+v", tc, got)
+		}
 	}
+}
 
-	got := pricing.SimulateConcurrencyCancellation(ctx, runs, jobsByRun, "main", 15)
-	if got.SupersededRunsCount != 1 || len(got.EvidenceRunIDs) != 1 || got.EvidenceRunIDs[0] != 101 {
-		t.Fatalf("expected ONLY PR #42 run 101 to be superseded, got %+v", got)
+func TestReplayAmbiguity(t *testing.T) {
+	for name, change := range map[string]func(*domain.WorkflowRun){
+		"fork":             func(r *domain.WorkflowRun) { r.IsForkPR = true },
+		"same revision":    func(r *domain.WorkflowRun) { r.HeadSHA = "a" },
+		"no revision":      func(r *domain.WorkflowRun) { r.HeadSHA = "" },
+		"no PR":            func(r *domain.WorkflowRun) { r.PRNumber = 0 },
+		"another PR":       func(r *domain.WorkflowRun) { r.PRNumber++ },
+		"another workflow": func(r *domain.WorkflowRun) { r.WorkflowID++ },
+		"another repo":     func(r *domain.WorkflowRun) { r.RepoID++ },
+		"rerun":            func(r *domain.WorkflowRun) { r.RunAttempt++ },
+		"same time":        func(r *domain.WorkflowRun) { r.CreatedAt = r.CreatedAt.Add(-2 * time.Minute) },
+	} {
+		runs, jobs := replayFixture()
+		change(&runs[1])
+		if got := pricing.SimulateConcurrencyCancellation(context.Background(), runs, jobs); got.Overlaps != 0 || got.RoundedMinutes != nil {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
-	// 8 mins saved over 15 days => 16 mins/month * $0.012 = $0.19/mo
-	if got.MonthlyMinsSaved != 16 {
-		t.Fatalf("expected 16 monthly mins saved, got %d", got.MonthlyMinsSaved)
+	runs, jobs := replayFixture()
+	j := jobs[101][0]
+	later := j
+	later.ID++
+	later.StartedAt = runs[1].CreatedAt.Add(2 * time.Minute)
+	rerun := j
+	rerun.ID += 2
+	rerun.RunAttempt++
+	jobs[101] = []domain.WorkflowJob{j, j, rerun, later}
+	got := pricing.SimulateConcurrencyCancellation(context.Background(), append(runs, runs...), jobs)
+	if got.EligibleRuns != 2 || got.Overlaps != 1 || got.Seconds != 840 || *got.RoundedMinutes != 14 || got.Pairs[0].Jobs != 2 {
+		t.Fatalf("double count or missed job %+v", got)
+	}
+	runs[0].Conclusion = "cancelled"
+	if got := pricing.SimulateConcurrencyCancellation(context.Background(), runs, jobs); got.Overlaps != 0 {
+		t.Fatal(got)
 	}
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -111,6 +112,17 @@ func (m *MemoryStore) ClaimWebhookDelivery(ctx context.Context, deliveryID, _ st
 	}
 	m.deliveries[deliveryID] = time.Now().UTC()
 	return true, nil
+}
+
+// ReleaseWebhookDelivery permits GitHub to retry a failed enqueue.
+func (m *MemoryStore) ReleaseWebhookDelivery(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.deliveries, id)
+	return nil
 }
 
 func (m *MemoryStore) UpsertOrganization(ctx context.Context, org domain.Organization) error {
@@ -281,16 +293,38 @@ func (m *MemoryStore) UpsertWorkflowFile(ctx context.Context, wf domain.Workflow
 	_, span := obs.StartSpan(ctx, "store.MemoryStore.UpsertWorkflowFile")
 	defer span.End(nil)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.putWorkflow(wf)
+	return nil
+}
+
+func (m *MemoryStore) putWorkflow(wf domain.WorkflowFile) {
 	if wf.ID == "" {
 		wf.ID = obs.NewID("wf")
 	}
+	wf.ActionLocks = maps.Clone(wf.ActionLocks)
 	wf.RawYAML = append([]byte(nil), wf.RawYAML...)
 	wf.LastSyncedAt = time.Now().UTC()
-	key := int64Key(wf.RepoID) + "|" + wf.Path
+	m.workflows[int64Key(wf.RepoID)+"|"+wf.Path] = wf
+}
 
+// ReplaceWorkflowFiles publishes a complete snapshot, including removals, in one operation.
+func (m *MemoryStore) ReplaceWorkflowFiles(ctx context.Context, repoID int64, files []domain.WorkflowFile) error {
 	m.mu.Lock()
-	m.workflows[key] = wf
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for k, wf := range m.workflows {
+		if wf.RepoID == repoID {
+			delete(m.workflows, k)
+		}
+	}
+	for _, wf := range files {
+		wf.RepoID = repoID
+		m.putWorkflow(wf)
+	}
 	return nil
 }
 
@@ -304,6 +338,7 @@ func (m *MemoryStore) ListWorkflowFiles(ctx context.Context, repoID int64) ([]do
 	for k, wf := range m.workflows {
 		if strings.HasPrefix(k, prefix) {
 			cp := wf
+			cp.ActionLocks = maps.Clone(wf.ActionLocks)
 			cp.RawYAML = append([]byte(nil), wf.RawYAML...)
 			out = append(out, cp)
 		}
@@ -365,6 +400,12 @@ func (m *MemoryStore) RecordWorkflowJobs(ctx context.Context, jobs []domain.Work
 		replaced := false
 		for i := range existing {
 			if existing[i].ID == j.ID {
+				if len(j.Steps) == 0 {
+					j.Steps = existing[i].Steps
+				}
+				if len(j.Signals) == 0 {
+					j.Signals = existing[i].Signals
+				}
 				existing[i] = j
 				replaced = true
 				break

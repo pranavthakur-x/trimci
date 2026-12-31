@@ -321,3 +321,32 @@ jobs:
 		t.Fatalf("unexpected diff stats on 20k-line file: %+v", stats)
 	}
 }
+
+func TestIsolatedPRCancellationPreview(t *testing.T) {
+	ctx := context.Background()
+	pe := patcher.NewEngine(analyzer.NewDefaultEngine())
+	wf := "name: Test\non: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n"
+	patch := func(path, src string) (patcher.PatchResult, error) {
+		return pe.PatchAndVerify(ctx, domain.Repository{Config: domain.DefaultRepoConfig()}, domain.WorkflowFile{Path: path, RawYAML: []byte(src)}, domain.Finding{RuleID: domain.RuleConcurrencyCancel, Patch: domain.PatchSpec{RuleID: domain.RuleConcurrencyCancel}})
+	}
+	a, err := patch(".github/workflows/a.yml", wf)
+	if err != nil || !bytes.Contains(a.PatchedYAML, []byte("github.event.pull_request.number")) || !bytes.Contains(a.PatchedYAML, []byte("github.event_name == 'pull_request'")) {
+		t.Fatalf("preview %s, %v", a.PatchedYAML, err)
+	}
+	b, err := patch(".github/workflows/b.yml", wf)
+	if err != nil || bytes.Equal(a.PatchedYAML, b.PatchedYAML) {
+		t.Fatalf("groups must differ even with the same workflow name: %v", err)
+	}
+	for _, raw := range []string{
+		strings.Replace(wf, "on: pull_request", "on: [pull_request, push]", 1),
+		strings.Replace(wf, "jobs:", "concurrency: existing\njobs:", 1),
+		strings.Replace(wf, "runs-on:", "concurrency: existing\n    runs-on:", 1),
+		strings.Replace(wf, "npm test", "npm publish", 1),
+		strings.Replace(wf, "- run:", "- if: always()\n        run:", 1),
+		strings.Replace(wf, "npm test", "./custom.sh", 1),
+	} {
+		if _, err := patch(".github/workflows/a.yml", raw); err == nil {
+			t.Errorf("unexpected edit %s", raw)
+		}
+	}
+}

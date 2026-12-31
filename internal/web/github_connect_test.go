@@ -1,453 +1,353 @@
-package web_test
+package web
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"github.com/trimci/trimci/internal/ghapp"
+	"github.com/trimci/trimci/internal/queue"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
-
-	"github.com/trimci/trimci/internal/domain"
-	"github.com/trimci/trimci/internal/ghapp"
-	"github.com/trimci/trimci/internal/queue"
-	"github.com/trimci/trimci/internal/store"
-	"github.com/trimci/trimci/internal/web"
+	"time"
 )
 
-type multiRepoFakeGateway struct {
-	repos map[string]domain.Repository
-	wfs   map[string][]domain.WorkflowFile
-}
-
-func (m *multiRepoFakeGateway) FetchRepositorySnapshot(_ context.Context, instID int64, owner, repo string) (domain.Repository, []domain.WorkflowFile, error) {
-	key := strings.ToLower(owner + "/" + repo)
-	rp, ok := m.repos[key]
-	if !ok {
-		rp = domain.Repository{
-			ID:             999,
-			InstallationID: instID,
-			FullName:       owner + "/" + repo,
-			DefaultBranch:  "main",
-			IsPrivate:      true,
-			IsEnabled:      true,
-			Config:         domain.DefaultRepoConfig(),
+func TestRepositorySelectionRequiresFreshGitHubAccess(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/repos" {
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": 42, "full_name": "alice/allowed", "default_branch": "main"}})
+			return
 		}
+		http.NotFound(w, r)
+	}))
+	defer github.Close()
+	s, cookies, _ := signedFixture(t)
+	s.cfg.GitHubAPIBaseURL = github.URL
+	w := callFixture(s, cookies, "POST", "/api/v1/github/repositories/selection", `{"selected":[{"id":99,"full_name":"alice/forged"}]}`)
+	if w.Code != 403 {
+		t.Fatalf("forged repo: %d %s", w.Code, w.Body.String())
 	}
-	rp.InstallationID = instID
-	return rp, m.wfs[key], nil
-}
-
-func (m *multiRepoFakeGateway) FetchRecentTelemetry(_ context.Context, _ int64, repo domain.Repository, _ int) ([]domain.WorkflowRun, []domain.WorkflowJob, []domain.CacheEvent, domain.CacheSnapshot, map[string]bool, error) {
-	return nil, nil, nil, domain.CacheSnapshot{RepoID: repo.ID}, map[string]bool{}, nil
-}
-
-func (m *multiRepoFakeGateway) OpenSignedDraftPR(_ context.Context, _ int64, _ domain.Repository, _, _ string, _ []byte, _, _, _ string) (ghapp.CreatedPR, error) {
-	return ghapp.CreatedPR{}, nil
-}
-func (m *multiRepoFakeGateway) UpdatePRBody(_ context.Context, _ int64, _, _ string, _ int, _ string) error {
-	return nil
-}
-func (m *multiRepoFakeGateway) PromoteDraftPRReady(_ context.Context, _ int64, _, _ string, _ int) error {
-	return nil
-}
-func (m *multiRepoFakeGateway) ClosePRWithComment(_ context.Context, _ int64, _, _ string, _ int, _ string) error {
-	return nil
-}
-func (m *multiRepoFakeGateway) RerunSingleWorkflow(_ context.Context, _ int64, _, _ string, _ int64) error {
-	return nil
-}
-func (m *multiRepoFakeGateway) UpsertControlCenterIssue(_ context.Context, _ int64, _, _ string, _ int, _, _ string) (int, error) {
-	return 1, nil
-}
-func (m *multiRepoFakeGateway) DeleteCacheEntry(_ context.Context, _ int64, _, _ string, _ int64) error {
-	return nil
-}
-func (m *multiRepoFakeGateway) CreatePRComment(_ context.Context, _ int64, _, _ string, _ int, _ string) error {
-	return nil
-}
-func (m *multiRepoFakeGateway) ListPullRequestFiles(_ context.Context, _ int64, _, _ string, _ int) ([]string, error) {
-	return nil, nil
-}
-func (m *multiRepoFakeGateway) FetchFileAtRef(_ context.Context, _ int64, _, _, _, _ string) ([]byte, error) {
-	return nil, nil
-}
-
-func generateTestRSAPEM(t *testing.T) string {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("rsa.GenerateKey: %v", err)
+	w = callFixture(s, cookies, "GET", "/api/v1/github/repositories", "")
+	if w.Code != 200 {
+		t.Fatalf("picker: %d %s", w.Code, w.Body.String())
 	}
-	block := &pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	}
-	return string(pem.EncodeToMemory(block))
 }
 
-func cookieByName(cookies []*http.Cookie, name string) *http.Cookie {
-	for _, c := range cookies {
-		if c.Name == name {
-			return c
-		}
-	}
-	return nil
-}
-
-func TestZeroSecretManifestInstallOAuthAndRepositoryChecklistFlow(t *testing.T) {
-	t.Parallel()
-
-	testPEM := generateTestRSAPEM(t)
-
-	// Fake GitHub Web + REST API server covering manifest conversion, OAuth exchange, user identity, and installation repos.
-	fakeGitHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/app-manifests/temp_manifest_code/conversions":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":             4242,
-				"slug":           "trimci-local",
-				"name":           "TrimCI-local",
-				"html_url":       "https://github.com/apps/trimci-local",
-				"client_id":      "Iv23litestclient",
-				"client_secret":  "ghs_manifest_client_secret",
-				"webhook_secret": "whsec_manifest_secret",
-				"pem":            testPEM,
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/login/oauth/access_token":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token": "ghu_user_oauth_token_123",
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/user":
-			if r.Header.Get("Authorization") != "Bearer ghu_user_oauth_token_123" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"login":      "pranav",
-				"avatar_url": "https://avatars.githubusercontent.com/u/1?v=4",
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/user/installations":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"total_count": 2,
-				"installations": []map[string]any{
-					{
-						"id":      701,
-						"account": map[string]any{"id": 11, "login": "pranav", "type": "User"},
-					},
-					{
-						"id":      702,
-						"account": map[string]any{"id": 22, "login": "pranav-labs", "type": "Organization"},
-					},
-				},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/user/installations/701/repositories":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"total_count": 2,
-				"repositories": []map[string]any{
-					{"id": 8001, "full_name": "pranav/api-core", "default_branch": "main", "private": true},
-					{"id": 8002, "full_name": "pranav/docs-site", "default_branch": "main", "private": false},
-				},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/user/installations/702/repositories":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"total_count": 1,
-				"repositories": []map[string]any{
-					{"id": 8003, "full_name": "pranav-labs/ml-worker", "default_branch": "main", "private": true},
-				},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/user/memberships/orgs":
-			// GitHub App user tokens without org members permission return 403; must be handled gracefully!
-			http.Error(w, `{"message":"Resource not accessible by integration"}`, http.StatusForbidden)
+func TestOAuthStoresStableIdentityAndVerifiedEmails(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/oauth/access_token":
+			_, _ = w.Write([]byte(`{"access_token":"token"}`))
+		case "/user":
+			_, _ = w.Write([]byte(`{"id":123,"login":"alice"}`))
+		case "/user/installations":
+			_, _ = w.Write([]byte(`{"installations":[]}`))
+		case "/user/memberships/orgs":
+			_, _ = w.Write([]byte(`[]`))
+		case "/user/emails":
+			_, _ = w.Write([]byte(`[{"email":"good@example.com","verified":true},{"email":"bad@example.com","verified":false}]`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer fakeGitHub.Close()
-
-	fakeGW := &multiRepoFakeGateway{
-		repos: map[string]domain.Repository{
-			"pranav/api-core": {
-				ID: 8001, FullName: "pranav/api-core", DefaultBranch: "main", IsPrivate: true, IsEnabled: true,
-				Config: domain.DefaultRepoConfig(),
-			},
-			"pranav-labs/ml-worker": {
-				ID: 8003, FullName: "pranav-labs/ml-worker", DefaultBranch: "main", IsPrivate: true, IsEnabled: true,
-				Config: domain.DefaultRepoConfig(),
-			},
-		},
-		wfs: map[string][]domain.WorkflowFile{
-			"pranav/api-core": {{
-				ID:   "wf_api",
-				Path: ".github/workflows/ci.yml",
-				RawYAML: []byte(`name: API CI
-on: [push, pull_request]
-jobs:
-  build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: go test ./...
-`),
-			}},
-			"pranav-labs/ml-worker": {{
-				ID:   "wf_ml",
-				Path: ".github/workflows/train.yml",
-				RawYAML: []byte(`name: Worker CI
-on: [push, pull_request]
-jobs:
-  test:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: pytest
-`),
-			}},
-		},
+	defer github.Close()
+	s, e := NewServer(ServerConfig{GitHubClientID: "id", GitHubClientSecret: "secret", SessionSecret: "session", GitHubWebBaseURL: github.URL, GitHubAPIBaseURL: github.URL})
+	if e != nil {
+		t.Fatal(e)
 	}
-
-	tmpDir := t.TempDir()
-	appCfgFile := filepath.Join(tmpDir, ".trimci-app.json")
-	st := store.NewMemoryStore()
-	mq := queue.NewMemoryQueue()
-
-	srv, err := web.NewServer(web.ServerConfig{
-		AppConfigPath:    appCfgFile,
-		GitHubAPIBaseURL: fakeGitHub.URL,
-		GitHubWebBaseURL: fakeGitHub.URL,
-		Store:            st,
-		Queue:            mq,
-		GitHub:           fakeGW,
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
+	r := httptest.NewRequest("GET", "http://example.com/auth/github/callback?state=state&code=code", nil)
+	r.AddCookie(&http.Cookie{Name: oauthStateCookie, Value: "state"})
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 302 {
+		t.Fatalf("callback: %d %s", w.Code, w.Body.String())
 	}
-	h := srv.Handler()
-
-	// 1. Hostile CSRF check on POST /api/v1/github/manifest
-	csrfReq := httptest.NewRequest(http.MethodPost, "/api/v1/github/manifest", nil)
-	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
-	csrfRec := httptest.NewRecorder()
-	h.ServeHTTP(csrfRec, csrfReq)
-	if csrfRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on cross-site manifest POST, got %d", csrfRec.Code)
+	if location := w.Header().Get("Location"); location != "/app" {
+		t.Fatalf("ordinary callback redirected to %q", location)
 	}
-
-	// 2. Request 1-click GitHub App manifest via Next.js proxy headers (X-Forwarded-Host: localhost:3000)
-	manReq := httptest.NewRequest(http.MethodPost, "/api/v1/github/manifest", strings.NewReader(`{}`))
-	manReq.Header.Set("X-Forwarded-Host", "localhost:3000")
-	manReq.Header.Set("X-Forwarded-Proto", "http")
-	manRec := httptest.NewRecorder()
-	h.ServeHTTP(manRec, manReq)
-	if manRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 manifest response, got %d: %s", manRec.Code, manRec.Body.String())
-	}
-	manifestStateCookie := cookieByName(manRec.Result().Cookies(), "trimci_manifest_state")
-	if manifestStateCookie == nil || manifestStateCookie.Value == "" {
-		t.Fatalf("expected trimci_manifest_state cookie set")
-	}
-
-	var manResp struct {
-		AlreadyConfigured bool   `json:"already_configured"`
-		ActionURL         string `json:"action_url"`
-		Manifest          string `json:"manifest"`
-	}
-	if err := json.Unmarshal(manRec.Body.Bytes(), &manResp); err != nil {
-		t.Fatalf("unmarshal manifest response: %v", err)
-	}
-	if manResp.AlreadyConfigured || !strings.Contains(manResp.ActionURL, "/settings/apps/new?state="+manifestStateCookie.Value) {
-		t.Fatalf("unexpected manifest action URL: %+v", manResp)
-	}
-
-	var parsedManifest map[string]any
-	if err := json.Unmarshal([]byte(manResp.Manifest), &parsedManifest); err != nil {
-		t.Fatalf("unmarshal inner manifest JSON: %v", err)
-	}
-	if parsedManifest["redirect_url"] != "http://localhost:3000/auth/github/manifest-callback" {
-		t.Fatalf("expected proxy-aware localhost:3000 redirect_url, got %v", parsedManifest["redirect_url"])
-	}
-	if _, hasSetupURL := parsedManifest["setup_url"]; hasSetupURL {
-		t.Fatalf("setup_url must be omitted when request_oauth_on_install is true")
-	}
-	hooks, _ := parsedManifest["hook_attributes"].(map[string]any)
-	if hooks["active"] != false || strings.Contains(hooks["url"].(string), "localhost") {
-		t.Fatalf("localhost manifest must disable active webhook and avoid localhost webhook URL: %+v", hooks)
-	}
-
-	// 3. Forged state on manifest callback must be rejected without writing .trimci-app.json
-	forgedCb := httptest.NewRequest(http.MethodGet, "/auth/github/manifest-callback?code=temp_manifest_code&state=wrong", nil)
-	forgedCb.AddCookie(manifestStateCookie)
-	forgedRec := httptest.NewRecorder()
-	h.ServeHTTP(forgedRec, forgedCb)
-	if _, statErr := os.Stat(appCfgFile); !os.IsNotExist(statErr) {
-		t.Fatalf("forged manifest callback must not write app config file")
-	}
-
-	// 4. Valid manifest callback saves .trimci-app.json (0600), hot-enables OAuth, and redirects to GitHub App install!
-	validCb := httptest.NewRequest(http.MethodGet, "/auth/github/manifest-callback?code=temp_manifest_code&state="+url.QueryEscape(manifestStateCookie.Value), nil)
-	validCb.AddCookie(manifestStateCookie)
-	validRec := httptest.NewRecorder()
-	h.ServeHTTP(validRec, validCb)
-	if validRec.Code != http.StatusFound {
-		t.Fatalf("expected 302 redirect to GitHub App installation, got %d", validRec.Code)
-	}
-	installLoc := validRec.Header().Get("Location")
-	oauthCookie := cookieByName(validRec.Result().Cookies(), "trimci_oauth_state")
-	if oauthCookie == nil || !strings.Contains(installLoc, "/apps/trimci-local/installations/new?state="+oauthCookie.Value) {
-		t.Fatalf("expected redirect to /apps/trimci-local/installations/new with state, got %s", installLoc)
-	}
-	info, statErr := os.Stat(appCfgFile)
-	if statErr != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected .trimci-app.json saved with 0600 permissions, err=%v mode=%v", statErr, info)
-	}
-
-	// 5. GitHub redirects back from install+OAuth (`request_oauth_on_install: true`) -> creates session & opens repo picker!
-	oauthCb := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=oauth_code_1&installation_id=701&setup_action=install&state="+url.QueryEscape(oauthCookie.Value), nil)
-	oauthCb.AddCookie(oauthCookie)
-	for _, c := range validRec.Result().Cookies() {
-		if c.Name == "trimci_oauth_intent" {
-			oauthCb.AddCookie(c)
+	var c *http.Cookie
+	for _, item := range w.Result().Cookies() {
+		if item.Name == sessionCookie {
+			c = item
 		}
 	}
-	oauthRec := httptest.NewRecorder()
-	h.ServeHTTP(oauthRec, oauthCb)
-	if oauthRec.Code != http.StatusFound || oauthRec.Header().Get("Location") != "/app?select_repos=1" {
-		t.Fatalf("expected redirect to /app?select_repos=1, got %d loc=%s body=%s", oauthRec.Code, oauthRec.Header().Get("Location"), oauthRec.Body.String())
+	if c == nil {
+		t.Fatal("no session cookie")
 	}
-	sessCookie := cookieByName(oauthRec.Result().Cookies(), "trimci_session")
-	if sessCookie == nil || sessCookie.Value == "" {
-		t.Fatalf("expected signed trimci_session cookie")
+	next := httptest.NewRequest("GET", "http://example.com/", nil)
+	next.AddCookie(c)
+	user, ok := s.currentUser(next)
+	if !ok || user.GitHubID != 123 || len(user.Emails) != 1 || user.Emails[0] != "good@example.com" {
+		t.Fatalf("identity: %+v %v", user, ok)
 	}
+}
 
-	// 6. List available GitHub repositories across BOTH personal (pranav) and org (pranav-labs) installations!
-	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/github/repositories", nil)
-	listReq.AddCookie(sessCookie)
-	listRec := httptest.NewRecorder()
-	h.ServeHTTP(listRec, listReq)
-	if listRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 from /api/v1/github/repositories, got %d: %s", listRec.Code, listRec.Body.String())
+func TestRepositorySelectionQueuesOnce(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/installations":
+			_, _ = w.Write([]byte(`{"installations":[{"id":88,"account":{"id":10,"login":"alice"}}]}`))
+		case "/app/installations/88/access_tokens":
+			_, _ = w.Write([]byte(`{"token":"installation-test-token","expires_at":"2099-01-01T00:00:00Z"}`))
+		case "/user/installations/88/repositories":
+			_, _ = w.Write([]byte(`{"total_count":1,"repositories":[{"id":42,"full_name":"alice/allowed","default_branch":"main"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer github.Close()
+	s, cookies, a := signedFixture(t)
+	s.cfg.GitHubAPIBaseURL = github.URL
+	s.authState.clientID = "Iv-fixture"
+	s.cfg.GitHub = ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{AppID: 88, PrivateKeyPEM: testSigningKey(t), BaseAPIURL: github.URL})
+	q := queue.NewMemoryQueue()
+	s.cfg.Queue = q
+	body := `{"selected":[{"id":42,"full_name":"alice/allowed"}]}`
+	w := callFixture(s, cookies, "POST", "/api/v1/github/repositories/selection", body)
+	if w.Code != 200 {
+		t.Fatalf("select: %d %s", w.Code, w.Body.String())
 	}
-	var listResp struct {
-		Connected    bool `json:"connected"`
-		Repositories []struct {
-			ID             int64  `json:"id"`
-			InstallationID int64  `json:"installation_id"`
-			FullName       string `json:"full_name"`
-			Checked        bool   `json:"checked"`
-		} `json:"repositories"`
+	before, e := s.teams.Balance(context.Background(), a.ID)
+	if e != nil || before != 29 {
+		t.Fatalf("balance %d %v", before, e)
 	}
-	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
-		t.Fatalf("unmarshal repositories list: %v", err)
+	job, ok, e := q.ClaimNext(context.Background(), time.Now())
+	if e != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, e)
 	}
-	if !listResp.Connected || len(listResp.Repositories) != 3 {
-		t.Fatalf("expected 3 repositories across personal + org installations, got %+v", listResp)
+	var payload BackfillJobPayload
+	if json.Unmarshal(job.Payload, &payload) != nil || payload.WorkspaceID != a.ID || payload.RepoID != 42 || payload.ChargeKey == "" {
+		t.Fatalf("payload: %+v", payload)
 	}
+	w = callFixture(s, cookies, "POST", "/api/v1/github/repositories/selection", body)
+	if w.Code != 200 {
+		t.Fatalf("repeat: %d %s", w.Code, w.Body.String())
+	}
+	after, _ := s.teams.Balance(context.Background(), a.ID)
+	if after != before {
+		t.Fatalf("repeat charged: %d -> %d", before, after)
+	}
+}
 
-	// 7. Hostile ownership check: user cannot select a repository in an org they don't manage!
-	forbidBody, _ := json.Marshal(map[string]any{
-		"selected": []map[string]any{
-			{"id": 9999, "installation_id": 701, "full_name": "foreign-org/secret-repo", "is_private": true},
-		},
-	})
-	forbidReq := httptest.NewRequest(http.MethodPost, "/api/v1/github/repositories/selection", bytes.NewReader(forbidBody))
-	forbidReq.AddCookie(sessCookie)
-	forbidRec := httptest.NewRecorder()
-	h.ServeHTTP(forbidRec, forbidReq)
-	if forbidRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 selecting foreign org repository, got %d: %s", forbidRec.Code, forbidRec.Body.String())
+func testSigningKey(t *testing.T) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+}
 
-	// 8. Check TWO PRIVATE repositories (`pranav/api-core` and `pranav-labs/ml-worker`) -> audited immediately!
-	selBody, _ := json.Marshal(map[string]any{
-		"selected": []map[string]any{
-			{"id": 8001, "installation_id": 701, "full_name": "pranav/api-core", "default_branch": "main", "is_private": true},
-			{"id": 8003, "installation_id": 702, "full_name": "pranav-labs/ml-worker", "default_branch": "main", "is_private": true},
-		},
-	})
-	selReq := httptest.NewRequest(http.MethodPost, "/api/v1/github/repositories/selection", bytes.NewReader(selBody))
-	selReq.AddCookie(sessCookie)
-	selRec := httptest.NewRecorder()
-	h.ServeHTTP(selRec, selReq)
-	if selRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 selecting 2 private repos, got %d: %s", selRec.Code, selRec.Body.String())
+func TestAppLoginBrowsesWithoutSigningKeyAndBlocksScan(t *testing.T) {
+	calls := map[string]int{}
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls[r.URL.Path]++
+		if r.Header.Get("Authorization") != "Bearer oauth-token" {
+			t.Errorf("missing user token")
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case "/user/installations":
+			fmt.Fprint(w, `{"installations":[{"id":88,"account":{"id":10,"login":"alice"}}]}`)
+		case "/user/installations/88/repositories":
+			fmt.Fprint(w, `{"total_count":1,"repositories":[{"id":42,"full_name":"alice/allowed","default_branch":"main"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer github.Close()
+	s, cookies, a := signedFixture(t)
+	s.cfg.GitHubAPIBaseURL = github.URL
+	s.authState.clientID = "Iv-fixture"
+	s.authState.appID = 88
+	s.cfg.GitHub = ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{AppID: 88, PrivateKeyPEM: []byte("invalid"), BaseAPIURL: github.URL})
+	w := callFixture(s, cookies, "GET", "/api/v1/session", "")
+	var state map[string]any
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &state) != nil || state["github_app_login"] != true || state["github_app_configured"] != false || state["github_install_url"] != "" {
+		t.Fatalf("session: %d %s", w.Code, w.Body.String())
 	}
-	var dashAfterSelect struct {
-		RepoCount int              `json:"repo_count"`
-		Findings  []domain.Finding `json:"findings"`
+	w = callFixture(s, cookies, "GET", "/api/v1/github/repositories", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "alice/allowed") || calls["/user/repos"] != 0 || strings.Contains(w.Body.String(), "oauth-token") {
+		t.Fatalf("browse: %d %s", w.Code, w.Body.String())
 	}
-	_ = json.Unmarshal(selRec.Body.Bytes(), &dashAfterSelect)
-	if dashAfterSelect.RepoCount != 2 || len(dashAfterSelect.Findings) < 2 {
-		t.Fatalf("expected 2 checked private repos with audited findings, got repos=%d findings=%d", dashAfterSelect.RepoCount, len(dashAfterSelect.Findings))
+	before, _ := s.teams.Balance(context.Background(), a.ID)
+	w = callFixture(s, cookies, "POST", "/api/v1/github/repositories/selection", `{"selected":[{"id":42,"full_name":"alice/allowed"}]}`)
+	after, _ := s.teams.Balance(context.Background(), a.ID)
+	if w.Code != 503 || before != after || !strings.Contains(w.Body.String(), "signing") {
+		t.Fatalf("scan should be gated: %d %s %d %d", w.Code, w.Body.String(), before, after)
 	}
+	if owner, _ := s.teams.WorkspaceForRepo(context.Background(), 42); owner != "" {
+		t.Fatal("repository bound before signing check")
+	}
+	w = callFixture(s, cookies, "GET", "/auth/github/install", "")
+	if w.Code != 503 {
+		t.Fatalf("unresolved slug should not redirect: %d", w.Code)
+	}
+}
 
-	// 9. Uncheck `pranav-labs/ml-worker` -> only `pranav/api-core` remains active in workspace!
-	unselBody, _ := json.Marshal(map[string]any{
-		"selected": []map[string]any{
-			{"id": 8001, "installation_id": 701, "full_name": "pranav/api-core", "default_branch": "main", "is_private": true},
-		},
-	})
-	unselReq := httptest.NewRequest(http.MethodPost, "/api/v1/github/repositories/selection", bytes.NewReader(unselBody))
-	unselReq.AddCookie(sessCookie)
-	unselRec := httptest.NewRecorder()
-	h.ServeHTTP(unselRec, unselReq)
-	if unselRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 updating repo selection, got %d", unselRec.Code)
+func TestAppSigningReloadPreservesRunningIdentity(t *testing.T) {
+	s, cookies, _ := signedFixture(t)
+	s.authState.clientID = "Iv-running"
+	s.authState.clientSecret = "running-secret"
+	path := filepath.Join(t.TempDir(), "app.json")
+	s.cfg.AppConfigPath = path
+	gw := ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{})
+	s.cfg.GitHub = gw
+	key := testSigningKey(t)
+	write := func(client string, id int64, pemKey []byte) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"client_id": client, "client_secret": "different-secret", "session_secret": "different-session", "app_id": id, "slug": "fixture-app", "private_key_pem": string(pemKey)})
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	var dashAfterUnselect struct {
-		RepoCount int `json:"repo_count"`
+	get := func() map[string]any {
+		t.Helper()
+		w := callFixture(s, cookies, "GET", "/api/v1/session", "")
+		var data map[string]any
+		if json.Unmarshal(w.Body.Bytes(), &data) != nil || w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "PRIVATE KEY") || strings.Contains(w.Body.String(), "running-secret") {
+			t.Fatal("session leaked credentials")
+		}
+		return data
 	}
-	_ = json.Unmarshal(unselRec.Body.Bytes(), &dashAfterUnselect)
-	if dashAfterUnselect.RepoCount != 1 {
-		t.Fatalf("expected 1 active repo after unchecking second repo, got %d", dashAfterUnselect.RepoCount)
+	write("Iv-other", 88, key)
+	state := get()
+	if gw.AppConfigured() || state["signed_in"] != true {
+		t.Fatalf("mismatched OAuth config loaded: %+v", state)
 	}
+	write("Iv-running", 88, key)
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = callFixture(s, cookies, "GET", "/api/v1/session", "") }()
+	}
+	wg.Wait()
+	state = get()
+	if !gw.AppConfigured() || state["github_app_configured"] != true || state["signed_in"] != true || gw.ActiveAppID() != 88 {
+		t.Fatalf("matching config not loaded: %+v", state)
+	}
+	if s.authState.clientID != "Iv-running" || s.authState.clientSecret != "running-secret" || s.userTokenForSession(sessionUser{SID: "test", Login: "alice"}) != "oauth-token" {
+		t.Fatal("OAuth or session credentials were replaced")
+	}
+	write("Iv-running", 99, testSigningKey(t))
+	state = get()
+	if gw.ActiveAppID() != 88 || state["github_app_slug"] != "fixture-app" {
+		t.Fatalf("configured App changed: %+v", state)
+	}
+}
 
-	// 10. Server restart simulation: new Server instance loads `.trimci-app.json`, accepts existing session cookie, and restores checked repos!
-	restartedStore := store.NewMemoryStore()
-	restartedQueue := queue.NewMemoryQueue()
-	srvRestarted, rErr := web.NewServer(web.ServerConfig{
-		AppConfigPath:    appCfgFile,
-		GitHubAPIBaseURL: fakeGitHub.URL,
-		GitHubWebBaseURL: fakeGitHub.URL,
-		Store:            restartedStore,
-		Queue:            restartedQueue,
-		GitHub:           fakeGW,
-	})
-	if rErr != nil {
-		t.Fatalf("NewServer after restart: %v", rErr)
+func TestAppVerificationFailureDoesNotDebit(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/installations":
+			fmt.Fprint(w, `{"installations":[{"id":88,"account":{"login":"alice"}}]}`)
+		case "/user/installations/88/repositories":
+			fmt.Fprint(w, `{"total_count":1,"repositories":[{"id":42,"full_name":"alice/allowed"}]}`)
+		default:
+			w.WriteHeader(401)
+		}
+	}))
+	defer github.Close()
+	s, cookies, a := signedFixture(t)
+	s.cfg.GitHubAPIBaseURL = github.URL
+	s.authState.clientID = "Iv-fixture"
+	s.cfg.GitHub = ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{AppID: 88, PrivateKeyPEM: testSigningKey(t), BaseAPIURL: github.URL})
+	before, _ := s.teams.Balance(context.Background(), a.ID)
+	w := callFixture(s, cookies, "POST", "/api/v1/github/repositories/selection", `{"selected":[{"id":42,"full_name":"alice/allowed"}]}`)
+	after, _ := s.teams.Balance(context.Background(), a.ID)
+	if w.Code != 503 || before != after {
+		t.Fatalf("unverified installation: %d %s", w.Code, w.Body.String())
 	}
-	srvRestarted.RestoreSelectedRepositories(context.Background())
+}
 
-	sessCheckReq := httptest.NewRequest(http.MethodGet, "/api/v1/session", nil)
-	sessCheckReq.AddCookie(sessCookie)
-	sessCheckRec := httptest.NewRecorder()
-	srvRestarted.Handler().ServeHTTP(sessCheckRec, sessCheckReq)
-	var sessPayload struct {
-		OAuthRequired bool   `json:"oauth_required"`
-		SignedIn      bool   `json:"signed_in"`
-		Login         string `json:"login"`
+func TestStartupPreservesConfiguredAppAndIgnoresMismatchedLocalApp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.json")
+	localKey := testSigningKey(t)
+	raw, _ := json.Marshal(map[string]any{"client_id": "Iv-running", "client_secret": "local-secret", "session_secret": "local-session", "app_id": 99, "slug": "different-app", "private_key_pem": string(localKey)})
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(sessCheckRec.Body.Bytes(), &sessPayload)
-	if !sessPayload.OAuthRequired || !sessPayload.SignedIn || sessPayload.Login != "pranav" {
-		t.Fatalf("expected persisted session & OAuth state across server restart, got %+v", sessPayload)
+	envKey := testSigningKey(t)
+	gw := ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{AppID: 88, PrivateKeyPEM: envKey})
+	s, err := NewServer(ServerConfig{AppConfigPath: path, GitHubClientID: "Iv-running", GitHubClientSecret: "running-secret", SessionSecret: "running-session", GitHubAppSlug: "running-app", GitHub: gw})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if !gw.AppConfigured() || gw.ActiveAppID() != 88 || s.authState.clientSecret != "running-secret" || s.authState.sessionSecret != "running-session" || s.authState.appSlug != "running-app" {
+		t.Fatal("local file replaced configured credentials")
+	}
+}
 
-	dashRestartReq := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard", nil)
-	dashRestartReq.AddCookie(sessCookie)
-	dashRestartRec := httptest.NewRecorder()
-	srvRestarted.Handler().ServeHTTP(dashRestartRec, dashRestartReq)
-	var dashRestart struct {
-		RepoCount int `json:"repo_count"`
+type injectedGitHubGateway struct{ ghapp.GitHubGateway }
+
+func TestInjectedGatewayIsConsideredConfigured(t *testing.T) {
+	s, err := NewServer(ServerConfig{GitHub: injectedGitHubGateway{}})
+	if err != nil || !s.githubAppConfigured() {
+		t.Fatalf("fake gateway not retained: %v", err)
 	}
-	_ = json.Unmarshal(dashRestartRec.Body.Bytes(), &dashRestart)
-	if dashRestart.RepoCount != 1 {
-		t.Fatalf("expected checked repo restored on startup, got %d", dashRestart.RepoCount)
+}
+
+func TestClassicOAuthCannotScanEvenWithSigningCredentials(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/repos" {
+			fmt.Fprint(w, `[{"id":42,"full_name":"alice/allowed"}]`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer github.Close()
+	s, cookies, a := signedFixture(t)
+	s.authState.clientID = "Ov-classic"
+	s.cfg.GitHubAPIBaseURL = github.URL
+	s.cfg.GitHub = ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{AppID: 88, PrivateKeyPEM: testSigningKey(t), BaseAPIURL: github.URL})
+	before, _ := s.teams.Balance(context.Background(), a.ID)
+	w := callFixture(s, cookies, "POST", "/api/v1/github/repositories/selection", `{"selected":[{"id":42,"full_name":"alice/allowed"}]}`)
+	after, _ := s.teams.Balance(context.Background(), a.ID)
+	if w.Code == 200 || before != after || s.githubAppLogin() {
+		t.Fatalf("classic OAuth scan allowed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestInsufficientCreditsSkipsInstallationTokenPreflight(t *testing.T) {
+	tokenCalls := 0
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/installations":
+			fmt.Fprint(w, `{"installations":[{"id":88,"account":{"login":"alice"}}]}`)
+		case "/user/installations/88/repositories":
+			fmt.Fprint(w, `{"total_count":1,"repositories":[{"id":42,"full_name":"alice/allowed"}]}`)
+		case "/app/installations/88/access_tokens":
+			tokenCalls++
+			w.WriteHeader(500)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer github.Close()
+	s, cookies, a := signedFixture(t)
+	s.cfg.GitHubAPIBaseURL = github.URL
+	s.authState.clientID = "Iv-fixture"
+	s.cfg.GitHub = ghapp.NewLiveGitHubGateway(ghapp.LiveGatewayConfig{AppID: 88, PrivateKeyPEM: testSigningKey(t), BaseAPIURL: github.URL})
+	if err := s.teams.Debit(context.Background(), a.ID, 30, "drain"); err != nil {
+		t.Fatal(err)
+	}
+	w := callFixture(s, cookies, "POST", "/api/v1/github/repositories/selection", `{"selected":[{"id":42,"full_name":"alice/allowed"}]}`)
+	if w.Code != http.StatusPaymentRequired || tokenCalls != 0 {
+		t.Fatalf("unexpected preflight: %d %s token requests %d", w.Code, w.Body.String(), tokenCalls)
+	}
+	if owner, _ := s.teams.WorkspaceForRepo(context.Background(), 42); owner != "" {
+		t.Fatal("repository bound without credits")
 	}
 }

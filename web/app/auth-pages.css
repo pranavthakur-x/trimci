@@ -27,7 +27,11 @@
   inset: auto 0 0;
   height: clamp(210px, 34vh, 360px);
   background: url("/alpine.webp") center bottom / cover no-repeat;
-  mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.94) 36%);
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.94) 36%
+  );
   pointer-events: none;
 }
 
@@ -58,7 +62,10 @@
     0 2px 4px rgba(18, 38, 58, 0.07),
     inset 0 0 0 1px rgba(24, 38, 49, 0.13),
     inset 0 -2px 0 rgba(24, 38, 49, 0.05);
-  transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  transition:
+    transform 0.15s ease,
+    box-shadow 0.15s ease,
+    background 0.15s ease;
 }
 
 .auth-home-btn:hover {
@@ -153,6 +160,20 @@
 .auth-cta-wrap {
   margin-top: 24px;
 }
+.auth-lead + .auth-github-btn {
+  margin-top: 24px;
+}
+.auth-alert .text-action {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #842b25;
+  cursor: pointer;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 
 .auth-github-btn {
   display: flex;
@@ -171,7 +192,10 @@
   box-shadow:
     inset 0 1.5px 0 rgba(255, 255, 255, 0.16),
     0 4px 12px rgba(9, 24, 45, 0.18);
-  transition: transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+  transition:
+    transform 0.15s ease,
+    background 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
 .auth-github-btn:hover:not(:disabled) {
@@ -188,7 +212,74 @@
 
 .auth-github-btn:disabled {
   opacity: 0.72;
+  cursor: not-allowed;
+}
+.auth-github-btn.is-checking:disabled {
   cursor: wait;
+}
+
+.auth-local-help {
+  margin-top: 14px;
+  padding: 13px 14px;
+  border: 1px solid #dbe7f0;
+  border-radius: 10px;
+  background: #f8fbfd;
+  color: #4f6072;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.auth-local-help strong {
+  color: #101e2d;
+}
+.auth-local-help p {
+  margin-top: 7px;
+}
+.auth-local-help a {
+  color: #245d91;
+  text-decoration: underline;
+}
+.auth-local-help code {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.auth-callback-label {
+  display: block;
+  margin-top: 7px;
+  color: #4f6072;
+}
+.auth-callback-copy {
+  display: flex;
+  gap: 6px;
+  margin-top: 3px;
+}
+.auth-callback-copy input {
+  flex: 1;
+  min-width: 0;
+  height: 33px;
+  padding: 0 8px;
+  border: 1px solid #d4dfe8;
+  border-radius: 7px;
+  background: #fff;
+  color: #263e55;
+  font: 12px var(--mono, monospace);
+}
+.auth-callback-copy button {
+  flex: none;
+  padding: 0 10px;
+  border: 1px solid #cbd9e5;
+  border-radius: 7px;
+  background: #fff;
+  color: #245d91;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.auth-copy-status:not(:empty) {
+  display: block;
+  margin-top: 5px;
+  color: #315b49;
+  font-size: 12px;
 }
 
 .auth-spin {
@@ -368,7 +459,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
   font-size: 13.5px;
   color: var(--auth-muted);
 }
@@ -384,6 +476,63 @@
 
 .auth-footer a:hover {
   color: #cd450e;
+}
+
+.auth-org-list {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auth-org-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid #dce5ee;
+  background: #f8fbfd;
+  color: var(--auth-ink);
+  text-align: left;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    transform 0.14s ease;
+}
+
+.auth-org-item:hover {
+  background: #eff6fc;
+  border-color: #b8cde1;
+  transform: translateY(-1px);
+}
+
+.auth-org-name {
+  font-weight: 610;
+  font-size: 14.5px;
+  letter-spacing: -0.02em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.auth-org-meta {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: #355777;
+  background: #ffffff;
+  border: 1px solid #dbe6f0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  text-transform: capitalize;
+}
+
+.auth-org-list + .auth-lead {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--auth-edge);
 }
 
 @media (max-width: 600px) {

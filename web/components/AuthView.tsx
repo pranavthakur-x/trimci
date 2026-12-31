@@ -1,267 +1,184 @@
 "use client";
-
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
-import { FormEvent, Suspense, useEffect, useId, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, Loader2, ShieldCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { ArrowLeft } from "lucide-react";
 import { Brand, GitHubMark } from "./Brand";
 import { useWorkspace } from "./WorkspaceProvider";
-import { api } from "@/lib/api";
 import { startGitHubConnect } from "@/lib/github-connect";
-import type { Session } from "@/lib/types";
 
-const REGISTER_STEPS = [
-  {
-    step: "1",
-    title: "Connect GitHub in one click",
-    detail: "No secrets, private keys, or personal tokens to paste.",
-  },
-  {
-    step: "2",
-    title: "Check your repositories",
-    detail: "Pick the exact repositories where you want TrimCI to run.",
-  },
-  {
-    step: "3",
-    title: "Review verified workflow diffs",
-    detail: "Read-only audit by default — zero changes pushed without you.",
-  },
-];
-
-const ERROR_MESSAGES: Record<string, string> = {
-  state_expired: "Your GitHub connection prompt expired. Click below to try again.",
-  missing_code: "GitHub did not complete authorization. Click below to try again.",
-  manifest_exchange_failed: "Could not complete GitHub App setup. Please try connecting again.",
-};
-
-export function AuthView({ mode }: { mode: "login" | "register" }) {
-  return (
-    <Suspense fallback={<AuthViewFallback mode={mode} />}>
-      <AuthViewInner mode={mode} />
-    </Suspense>
-  );
-}
-
-function AuthViewInner({ mode }: { mode: "login" | "register" }) {
+export function AuthView() {
+  const { session, loading, error: connectionError, refresh } = useWorkspace();
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const formId = useId();
-  const { session, loading, refresh, showToast } = useWorkspace();
-
-  const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState("");
-  const [localLogin, setLocalLogin] = useState("");
-  const [localOrg, setLocalOrg] = useState("");
-  const [localBusy, setLocalBusy] = useState(false);
-  const autoConnectTriggered = useRef(false);
-
-  const isRegister = mode === "register";
-  const showOfflineLocal = searchParams.get("mode") === "local" && !session.oauth_required;
-  const queryErr = searchParams.get("error") || "";
-  const activeError = error || (queryErr ? ERROR_MESSAGES[queryErr] || "Could not sign in with GitHub." : "");
-
+  const [localCallback, setLocalCallback] = useState("");
+  const [copyStatus, setCopyStatus] = useState("");
+  const callbackInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (session.signed_in) {
-      router.replace("/app");
+    if (
+      ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)
+    ) {
+      setLocalCallback(window.location.origin + "/auth/github/callback");
     }
-  }, [router, session.signed_in]);
-
+  }, []);
   useEffect(() => {
-    if (loading || session.signed_in || autoConnectTriggered.current) return;
-    if (searchParams.get("connect") === "1") {
-      autoConnectTriggered.current = true;
-      void handleGitHubClick();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, session.signed_in, searchParams]);
-
-  async function handleGitHubClick() {
-    setError("");
-    setConnecting(true);
+    if (!loading && session.signed_in)
+      router.replace(
+        sessionStorage.getItem("trimci_join_token") ? "/join" : "/app",
+      );
+  }, [loading, session.signed_in, router]);
+  const localURL = localCallback ? new URL(localCallback) : null;
+  const localPort =
+    localURL?.port || (localURL?.protocol === "https:" ? "443" : "80");
+  const setupCommand =
+    localPort === "3000"
+      ? "make setup-github"
+      : `make setup-github WEB_PORT=${localPort}`;
+  async function copyCallback() {
     try {
-      await startGitHubConnect(session, isRegister ? "install" : "login");
-    } catch (err) {
-      setConnecting(false);
-      setError(err instanceof Error ? err.message : "Could not connect to GitHub.");
+      await navigator.clipboard.writeText(localCallback);
+      setCopyStatus("Callback copied.");
+    } catch {
+      callbackInput.current?.focus();
+      callbackInput.current?.select();
+      setCopyStatus("Select and copy the callback URL.");
     }
   }
-
-  async function onLocalDevSignIn(e: FormEvent) {
-    e.preventDefault();
-    setError("");
-    setLocalBusy(true);
+  async function signIn() {
     try {
-      await api<Session>("/auth/dev-login", {
-        method: "POST",
-        body: JSON.stringify({ login: localLogin.trim(), org: localOrg.trim() }),
-      });
-      await refresh();
-      showToast("Signed in locally");
-      router.push("/app");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not sign in");
-    } finally {
-      setLocalBusy(false);
+      await startGitHubConnect(session, "login");
+    } catch (e) {
+      setError(
+        e instanceof Error ? e.message : "GitHub sign-in is unavailable.",
+      );
     }
   }
-
   return (
     <div className="auth-page">
       <div className="auth-scenery" aria-hidden="true" />
-
       <header className="auth-mast">
         <Brand />
         <Link href="/" className="auth-home-btn">
-          <ArrowLeft size={15} aria-hidden="true" />
-          Back to home
+          <ArrowLeft size={15} /> Back to home
         </Link>
       </header>
-
       <main className="auth-stage">
         <div className="auth-frame">
           <section className="auth-card">
-            <div className="auth-pill">
-              <span className="auth-pill-dot" aria-hidden="true" />
-              {isRegister ? "1-click GitHub install" : "Welcome back"}
-            </div>
-
-            <h1>{isRegister ? "Install TrimCI on GitHub" : "Sign in to TrimCI"}</h1>
+            <div className="auth-pill">GitHub sign-in</div>
+            <h1>Sign in to TrimCI</h1>
             <p className="auth-lead">
-              {isRegister
-                ? "Connect your GitHub account, check the repositories where you want TrimCI to run, and you’re set."
-                : "Continue with GitHub to open your connected repositories, workflow diffs, and savings ledger."}
+              Continue with GitHub to create or join an organization and work
+              with your repositories.
             </p>
-
-            <div className="auth-cta-wrap">
-              <button
-                type="button"
-                className="auth-github-btn"
-                onClick={() => void handleGitHubClick()}
-                disabled={connecting}
-              >
-                {connecting ? (
+            <button
+              className={`auth-github-btn${loading ? " is-checking" : ""}`}
+              disabled={
+                loading || !!connectionError || !session.github_configured
+              }
+              onClick={() => void signIn()}
+            >
+              {loading ? (
+                "Checking GitHub sign-in…"
+              ) : (
+                <>
+                  <GitHubMark size={20} /> Continue with GitHub
+                </>
+              )}
+            </button>
+            {connectionError ? (
+              <div className="auth-alert" role="alert">
+                Cannot reach the TrimCI API.{" "}
+                {localURL ? (
                   <>
-                    <Loader2 size={19} className="auth-spin" aria-hidden="true" />
-                    Connecting to GitHub…
+                    From the repository root, run <code>make run-server</code>,
+                    then{" "}
                   </>
                 ) : (
-                  <>
-                    <GitHubMark size={20} />
-                    {isRegister ? "Connect GitHub & choose repos" : "Continue with GitHub"}
-                  </>
+                  <>Contact your administrator or </>
                 )}
-              </button>
-
-              {activeError ? (
-                <div className="auth-alert" role="alert">
-                  {activeError}
-                </div>
-              ) : null}
-            </div>
-
-            {isRegister ? (
-              <div className="auth-steps-box" aria-label="How GitHub setup works">
-                {REGISTER_STEPS.map((item) => (
-                  <div key={item.step} className="auth-step-row">
-                    <span className="auth-step-check" aria-hidden="true">
-                      <Check size={12} strokeWidth={2.6} />
-                    </span>
-                    <div className="auth-step-text">
-                      <strong>{item.title}</strong>
-                      <span>{item.detail}</span>
-                    </div>
-                  </div>
-                ))}
+                <button
+                  type="button"
+                  className="text-action"
+                  onClick={() => void refresh()}
+                >
+                  Try again
+                </button>
+                .
+              </div>
+            ) : !loading && !session.github_configured ? (
+              <div className="auth-alert" role="alert">
+                GitHub sign-in is not configured.{" "}
+                {localURL
+                  ? "Complete local setup below, then "
+                  : "Contact your administrator or "}
+                <button
+                  type="button"
+                  className="text-action"
+                  onClick={() => void refresh()}
+                >
+                  Check again
+                </button>
+                .
               </div>
             ) : (
-              <div className="auth-login-notes">
-                <div className="auth-trust-row">
-                  <ShieldCheck size={16} aria-hidden="true" />
-                  <span>No secrets or tokens to paste · Read-only workflow audit by default</span>
+              error && (
+                <div className="auth-alert" role="alert">
+                  {error}
                 </div>
-                <Link href="/audit" className="auth-try-link">
-                  Or paste a single YAML file without signing in
-                  <ArrowRight size={14} aria-hidden="true" />
-                </Link>
-              </div>
+              )
             )}
-
-            {showOfflineLocal ? (
-              <form id={formId} className="auth-offline-box" onSubmit={(e) => void onLocalDevSignIn(e)}>
-                <div className="auth-offline-head">
-                  <span>Offline local preview</span>
-                  <span className="auth-offline-tag">Local</span>
+            {!loading &&
+              localURL &&
+              !connectionError &&
+              !session.github_configured && (
+                <div className="auth-local-help">
+                  <strong>Local setup</strong>
+                  <p>
+                    <a
+                      href="https://github.com/settings/applications/new"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Register a GitHub OAuth app
+                    </a>{" "}
+                    with these URLs:
+                  </p>
+                  <p>
+                    Homepage: <code>{localURL.origin}</code>
+                  </p>
+                  <label
+                    className="auth-callback-label"
+                    htmlFor="auth-callback-url"
+                  >
+                    Callback URL
+                  </label>
+                  <div className="auth-callback-copy">
+                    <input
+                      ref={callbackInput}
+                      id="auth-callback-url"
+                      value={localCallback}
+                      readOnly
+                      onFocus={(event) => event.currentTarget.select()}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void copyCallback()}
+                      aria-label="Copy callback URL"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                  <span className="auth-copy-status" aria-live="polite">
+                    {copyStatus}
+                  </span>
+                  <p>
+                    Run <code>{setupCommand}</code> from the repository root,
+                    enter the app’s Client ID and secret in the terminal, then
+                    click Check again.
+                  </p>
                 </div>
-                <div className="auth-offline-grid">
-                  <input
-                    id={`${formId}-login`}
-                    type="text"
-                    value={localLogin}
-                    onChange={(e) => setLocalLogin(e.target.value)}
-                    placeholder="github-username"
-                    aria-label="GitHub username"
-                    required
-                  />
-                  <input
-                    id={`${formId}-org`}
-                    type="text"
-                    value={localOrg}
-                    onChange={(e) => setLocalOrg(e.target.value)}
-                    placeholder="org (optional)"
-                    aria-label="Organization (optional)"
-                  />
-                </div>
-                <button type="submit" className="auth-offline-btn" disabled={localBusy}>
-                  {localBusy ? "Opening…" : "Open offline workspace"}
-                </button>
-              </form>
-            ) : null}
-
-            <div className="auth-footer">
-              <span>{isRegister ? "Already connected GitHub?" : "New to TrimCI?"}</span>
-              <Link href={isRegister ? "/login" : "/register"}>
-                {isRegister ? "Sign in" : "Install on GitHub"}
-                <ArrowRight size={14} aria-hidden="true" />
-              </Link>
-            </div>
-          </section>
-        </div>
-      </main>
-    </div>
-  );
-}
-
-function AuthViewFallback({ mode }: { mode: "login" | "register" }) {
-  const isRegister = mode === "register";
-  return (
-    <div className="auth-page">
-      <div className="auth-scenery" aria-hidden="true" />
-      <header className="auth-mast">
-        <Brand />
-        <Link href="/" className="auth-home-btn">
-          <ArrowLeft size={15} aria-hidden="true" />
-          Back to home
-        </Link>
-      </header>
-      <main className="auth-stage">
-        <div className="auth-frame">
-          <section className="auth-card">
-            <div className="auth-pill">
-              <span className="auth-pill-dot" aria-hidden="true" />
-              {isRegister ? "1-click GitHub install" : "Welcome back"}
-            </div>
-            <h1>{isRegister ? "Install TrimCI on GitHub" : "Sign in to TrimCI"}</h1>
-            <p className="auth-lead">
-              {isRegister
-                ? "Connect your GitHub account, check the repositories where you want TrimCI to run, and you’re set."
-                : "Continue with GitHub to open your connected repositories, workflow diffs, and savings ledger."}
-            </p>
-            <div className="auth-cta-wrap">
-              <div className="auth-github-btn" aria-hidden="true">
-                <GitHubMark size={20} />
-                {isRegister ? "Connect GitHub & choose repos" : "Continue with GitHub"}
-              </div>
-            </div>
+              )}
           </section>
         </div>
       </main>

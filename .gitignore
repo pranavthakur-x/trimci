@@ -6,3 +6,10 @@ web/node_modules/
 web/.next/
 web/.next-dev/
 web/out/
+
+# Local GitHub App credentials and interrupted setup files.
+.trimci-app.json.*
+.trimci-app-*.tmp
+.trimci-app-*.lock
+*.pem
+*.key

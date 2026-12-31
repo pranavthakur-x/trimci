@@ -146,6 +146,7 @@ func TestBenchmarkFSM_EdgeCases_FlakyTestAttributionRegressionAndTerminalGuard(t
 			Conclusion:         "success",
 			BaselineBilledMins: 2,
 			MeasuredBilledMins: 6,
+			BaselineP50Sec:     120, MeasuredSec: 360,
 		},
 	})
 	if err != nil {
@@ -182,6 +183,7 @@ func TestBenchmarkFSM_EdgeCases_FlakyTestAttributionRegressionAndTerminalGuard(t
 			Conclusion:         "success",
 			BaselineBilledMins: 4,
 			MeasuredBilledMins: 4,
+			BaselineP50Sec:     240,
 			MeasuredSec:        240,
 		},
 	})
@@ -214,5 +216,25 @@ func TestConfidenceTracker_TricorderCircuitBreakerAndRenovateBadge(t *testing.T)
 	}
 	if !ct.ShouldDemoteRule(domain.RuleArtifactRetentionBloat) {
 		t.Fatalf("expected Tricorder circuit breaker to demote rule with 27%% acceptance!")
+	}
+}
+
+func TestBenchmarkRequiresEvidenceAndDoesNotInventSavings(t *testing.T) {
+	ctx := context.Background()
+	pr := domain.OptimizationPR{ID: "pr", RuleID: domain.RuleMissingDepCache, State: domain.PRStateDraft, BenchmarkStatus: domain.BenchPass1Priming}
+	bm := domain.PRBenchmark{PassNumber: 2, Conclusion: "success", BaselineP50Sec: 240, MeasuredSec: 100, BaselineBilledMins: 4, MeasuredBilledMins: 2}
+	out, err := benchmark.EvaluateBenchmarkRun(ctx, benchmark.EvaluationInput{PR: pr, Benchmark: bm, Finding: domain.Finding{EstMonthlySavingsUSD: 100}})
+	if err != nil || out.Action != benchmark.ActionWait {
+		t.Fatalf("no cache hit: %+v %v", out, err)
+	}
+	bm.CacheVerified = true
+	out, err = benchmark.EvaluateBenchmarkRun(ctx, benchmark.EvaluationInput{PR: pr, Benchmark: bm, Finding: domain.Finding{EstMonthlySavingsUSD: 100}})
+	if err != nil || out.Action != benchmark.ActionPromoteReadyForReview || out.UpdatedPR.VerifiedMonthlyUSD != 0 {
+		t.Fatalf("missing pricing should not invent savings: %+v %v", out, err)
+	}
+	bm.BaselineP50Sec = 0
+	out, err = benchmark.EvaluateBenchmarkRun(ctx, benchmark.EvaluationInput{PR: pr, Benchmark: bm})
+	if err != nil || out.Action != benchmark.ActionWait {
+		t.Fatalf("no baseline: %+v %v", out, err)
 	}
 }

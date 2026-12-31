@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/trimci/trimci/internal/analyzer"
@@ -16,19 +18,21 @@ import (
 	"github.com/trimci/trimci/internal/guard"
 	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/patcher"
-	"github.com/trimci/trimci/internal/pricing"
 	"github.com/trimci/trimci/internal/store"
+	"github.com/trimci/trimci/internal/validation"
 )
 
 // Orchestrator coordinates end-to-end repository backfills, 14-rule analysis, surgical Draft-PR opening,
 // Zero-Login GitHub Issue checkbox updates, 10 GB cache GC, and live 2-pass benchmark promotions.
 type Orchestrator struct {
-	store      store.Store
-	gh         GitHubGateway
-	analyzer   *analyzer.Engine
-	patcher    *patcher.Engine
-	confidence *benchmark.ConfidenceTracker
-	reviewer   assist.Client
+	benchmarkMu sync.Mutex
+	reviewerMu  sync.RWMutex
+	store       store.Store
+	gh          GitHubGateway
+	analyzer    *analyzer.Engine
+	patcher     *patcher.Engine
+	confidence  *benchmark.ConfidenceTracker
+	reviewer    assist.Client
 }
 
 // NewOrchestrator constructs a full TrimCI domain orchestrator.
@@ -59,6 +63,7 @@ func NewOrchestrator(
 
 // SyncAuditResult summarizes a complete repository backfill, waste audit, cache GC, and Auto-PR pass.
 type SyncAuditResult struct {
+	Checks         []validation.Check
 	Repo           domain.Repository
 	Findings       []domain.Finding
 	EvictedCaches  int
@@ -84,18 +89,13 @@ func (o *Orchestrator) SyncAndAuditRepository(
 	if fErr != nil {
 		return SyncAuditResult{}, fErr
 	}
-	if o.store != nil && repo.IsPrivate {
-		if limErr := o.enforcePrivateRepoLimit(ctx, ownerLogin(repo.FullName, owner), repo); limErr != nil {
-			return SyncAuditResult{}, limErr
-		}
-	}
 	runs, jobs, cacheEvents, cacheSnap, openPRRefs, tErr := o.gh.FetchRecentTelemetry(ctx, installationID, repo, 35)
 	if tErr != nil {
 		return SyncAuditResult{}, tErr
 	}
 	runs, jobs, observationDays := analyzer.BoundObservationWindow(runs, jobs, time.Now().UTC(), 14)
 
-	repo.BackfillStatus = "completed"
+	repo.BackfillStatus = "scanning"
 	if o.store != nil {
 		if pErr := EnsureOrgAndInstallation(ctx, o.store, installationID, repo.OwnerGitHubID, ownerLogin(repo.FullName, owner), repo.Config.Mode); pErr != nil {
 			return SyncAuditResult{}, pErr
@@ -103,10 +103,8 @@ func (o *Orchestrator) SyncAndAuditRepository(
 		if uErr := o.store.UpsertRepository(ctx, repo); uErr != nil {
 			return SyncAuditResult{}, uErr
 		}
-		for _, wf := range workflows {
-			if wErr := o.store.UpsertWorkflowFile(ctx, wf); wErr != nil {
-				return SyncAuditResult{}, wErr
-			}
+		if wErr := o.store.ReplaceWorkflowFiles(ctx, repo.ID, workflows); wErr != nil {
+			return SyncAuditResult{}, wErr
 		}
 		if rErr := o.store.RecordWorkflowRuns(ctx, runs); rErr != nil {
 			return SyncAuditResult{}, rErr
@@ -141,27 +139,40 @@ func (o *Orchestrator) SyncAndAuditRepository(
 		}
 
 		for _, f := range wfFindings {
-			pRes, pErr := o.patcher.PatchAndVerify(ctx, repo, wf, f)
-			if pErr != nil {
-				// Any candidate patch that fails any of the 4 compilers is silently filtered out!
-				continue
+			// Evidence remains useful when a workflow needs manual review.
+			if r := f.Evidence.Replay; r == nil || r.ReviewReason == "" {
+				pRes, pErr := o.patcher.PatchAndVerify(ctx, repo, wf, f)
+				if pErr != nil {
+					// Any candidate patch that fails any of the 4 compilers is silently filtered out!
+					continue
+				}
+				f.UnifiedDiffPreview = guard.ScrubSecrets(pRes.UnifiedDiff)
+				f.PatchedYAML = pRes.PatchedYAML
 			}
-			f.UnifiedDiffPreview = guard.ScrubSecrets(pRes.UnifiedDiff)
-			f.PatchedYAML = pRes.PatchedYAML
 			if o.store != nil {
 				saved, uErr := o.store.UpsertFinding(ctx, f)
 				if uErr != nil {
 					return SyncAuditResult{}, uErr
 				}
-				saved.PatchedYAML = pRes.PatchedYAML
+				saved.PatchedYAML = f.PatchedYAML
 				f = saved
 			}
 			out.Findings = append(out.Findings, f)
 		}
 	}
 
+	repo.BackfillStatus = "completed"
+	if o.store != nil {
+		if e := o.store.UpsertRepository(ctx, repo); e != nil {
+			return SyncAuditResult{}, e
+		}
+	}
 	out.Repo = repo
-	if readOnlyCLI || repo.Config.Mode == domain.ModeReadOnly {
+	if readOnlyCLI {
+		out.Checks = validation.Repository(ctx, repo, workflows).Checks
+		return out, nil
+	}
+	if repo.Config.Mode == domain.ModeReadOnly {
 		return out, nil
 	}
 
@@ -183,7 +194,7 @@ func (o *Orchestrator) SyncAndAuditRepository(
 				break
 			}
 			f := &out.Findings[idx]
-			if f.Status != domain.FindingOpen || f.Evidence.SampledRunsCount == 0 || o.confidence.ShouldDemoteRule(f.RuleID) {
+			if f.RuleID == domain.RuleConcurrencyCancel || f.Status != domain.FindingOpen || f.Evidence.SampledRunsCount == 0 || o.confidence.ShouldDemoteRule(f.RuleID) {
 				continue
 			}
 			wf := wfByPath[f.WorkflowPath]
@@ -197,7 +208,13 @@ func (o *Orchestrator) SyncAndAuditRepository(
 	}
 
 	// Lock 4: Upsert Zero-Login Pinned GitHub Issue "Savings Control Center"
-	issueBody := firewall.RenderControlCenterIssue(repo, out.Findings, len(runs), 0)
+	var actionable []domain.Finding
+	for _, f := range out.Findings {
+		if f.RuleID != domain.RuleConcurrencyCancel {
+			actionable = append(actionable, f)
+		}
+	}
+	issueBody := firewall.RenderControlCenterIssue(repo, actionable, len(runs), 0)
 	if issNum, iErr := o.gh.UpsertControlCenterIssue(ctx, installationID, owner, repoName, repo.ControlCenterIssueNum, "⚡ TrimCI Savings Control Center", issueBody); iErr == nil {
 		repo.ControlCenterIssueNum = issNum
 		out.IssueNumber = issNum
@@ -299,7 +316,7 @@ func (o *Orchestrator) HandleIssueCheckboxEdit(ctx context.Context, repoID int64
 				continue
 			}
 			f, fErr := o.store.GetFinding(ctx, m.Target)
-			if fErr != nil || f.RepoID != repoID || f.Status != domain.FindingOpen || repo.Config.Mode == domain.ModeReadOnly {
+			if fErr != nil || f.RuleID == domain.RuleConcurrencyCancel || f.RepoID != repoID || f.Status != domain.FindingOpen || repo.Config.Mode == domain.ModeReadOnly {
 				continue
 			}
 			wf, ok := wfMap[f.WorkflowPath]
@@ -385,134 +402,197 @@ func (o *Orchestrator) HandlePRCheckboxEdit(ctx context.Context, repoID int64, p
 }
 
 // HandleBenchmarkRunCompleted drives the Silent Draft-PR 2-Pass Empirical Gate when CI finishes on `trimci/opt-*`.
-func (o *Orchestrator) HandleBenchmarkRunCompleted(
-	ctx context.Context,
-	repoID int64,
-	branchName string,
-	runID int64,
-	conclusion string,
-	measuredSec int,
-	measuredBilledMins int,
-	cacheVerified bool,
-	failedStepName string,
-	historicalFlakeRates map[string]float64,
-) (action benchmark.NextAction, err error) {
-	ctx, span := obs.StartSpan(ctx, "ghapp.Orchestrator.HandleBenchmarkRunCompleted",
-		slog.String("branch", branchName),
-		slog.String("conclusion", conclusion),
-	)
-	defer span.End(&err)
+// HandleBenchmarkRunCompleted retains the old API but cannot verify delivery identity.
+func (o *Orchestrator) HandleBenchmarkRunCompleted(ctx context.Context, repoID int64, branchName string, runID int64, conclusion string, measuredSec, measuredBilledMins int, cacheVerified bool, failedStepName string, historicalFlakeRates map[string]float64) (benchmark.NextAction, error) {
+	return benchmark.ActionWait, nil
+}
 
-	repo, rErr := o.store.GetRepository(ctx, repoID)
-	if rErr != nil {
-		return benchmark.ActionWait, rErr
+type benchmarkEvidenceGateway interface {
+	FetchBenchmarkEvidence(context.Context, domain.Repository, int, int64) (string, string, domain.WorkflowRun, []domain.WorkflowJob, error)
+	FetchBenchmarkCacheHit(context.Context, domain.Repository, domain.WorkflowJob) (bool, error)
+}
+
+// HandleBenchmarkDelivery only evaluates a matching completed job against same-job default-branch history.
+func (o *Orchestrator) HandleBenchmarkDelivery(ctx context.Context, repoID int64, branchName string, runID int64, attempt int, headSHA string) (benchmark.NextAction, error) {
+	o.benchmarkMu.Lock()
+	defer o.benchmarkMu.Unlock()
+	if runID <= 0 || attempt <= 0 || headSHA == "" || !IsTrimCIBotBranch(branchName) {
+		return benchmark.ActionWait, nil
 	}
-	pr, found, pErr := o.store.GetOptimizationPRByBranch(ctx, repoID, branchName)
-	if pErr != nil || !found {
-		return benchmark.ActionWait, pErr
+	repo, err := o.store.GetRepository(ctx, repoID)
+	if err != nil {
+		return benchmark.ActionWait, err
 	}
-	finding, fErr := o.store.GetFinding(ctx, pr.FindingID)
-	if fErr != nil {
-		return benchmark.ActionWait, fErr
+	pr, found, err := o.store.GetOptimizationPRByBranch(ctx, repoID, branchName)
+	if err != nil || !found {
+		return benchmark.ActionWait, err
+	}
+	if pr.State != domain.PRStateDraft || pr.HeadSHA == "" || pr.HeadSHA != headSHA {
+		return benchmark.ActionWait, nil
+	}
+	finding, err := o.store.GetFinding(ctx, pr.FindingID)
+	if err != nil {
+		return benchmark.ActionWait, err
+	}
+	gateway, ok := o.gh.(benchmarkEvidenceGateway)
+	if !ok {
+		return benchmark.ActionWait, nil
+	}
+	branch, sha, run, jobs, err := gateway.FetchBenchmarkEvidence(ctx, repo, pr.GitHubPRNumber, runID)
+	if err != nil {
+		return benchmark.ActionWait, err
+	}
+	if branch != branchName || sha != headSHA || run.ID != runID || run.RepoID != repoID || run.HeadBranch != branchName || run.HeadSHA != headSHA || run.RunAttempt != attempt || run.Status != "completed" || run.WorkflowPath != finding.WorkflowPath || run.IsForkPR {
+		return benchmark.ActionWait, nil
+	}
+	var measured domain.WorkflowJob
+	matches := 0
+	for _, j := range jobs {
+		if j.Name == finding.JobID && j.RunID == runID && j.RunAttempt == attempt && j.Status == "completed" {
+			measured = j
+			matches++
+		}
+	}
+	if matches != 1 || measured.DurationSeconds <= 0 || measured.BilledMinutes <= 0 || measured.Conclusion == "" || (run.Conclusion != "success" && measured.Conclusion == "success") {
+		return benchmark.ActionWait, nil
+	}
+	prev, err := o.store.ListBenchmarksForPR(ctx, pr.ID)
+	if err != nil {
+		return benchmark.ActionWait, err
+	}
+	deliveryID := fmt.Sprintf("%s-%d-%d", pr.ID, runID, attempt)
+	for _, bm := range prev {
+		if bm.ID == deliveryID {
+			return benchmark.ActionWait, nil
+		}
+	}
+	// Only same-workflow, same-job successes on the default branch provide a baseline.
+	since := time.Now().UTC().Add(-14 * 24 * time.Hour)
+	runs, err := o.store.ListWorkflowRuns(ctx, repoID, since)
+	if err != nil {
+		return benchmark.ActionWait, err
+	}
+	history, err := o.store.ListWorkflowJobs(ctx, repoID, since)
+	if err != nil {
+		return benchmark.ActionWait, err
+	}
+	valid := map[int64]domain.WorkflowRun{}
+	for _, r := range runs {
+		if r.HeadBranch == repo.DefaultBranch && r.WorkflowPath == finding.WorkflowPath && r.Status == "completed" && r.Conclusion == "success" && !r.IsForkPR {
+			valid[r.ID] = r
+		}
+	}
+	var durations []int
+	var baselineRates []float64
+	candidates := map[int64][]domain.WorkflowJob{}
+	for _, j := range history {
+		r, ok := valid[j.RunID]
+		if ok && j.RunAttempt == r.RunAttempt && j.Name == finding.JobID && j.Conclusion == "success" && j.DurationSeconds > 0 {
+			candidates[j.RunID] = append(candidates[j.RunID], j)
+		}
+	}
+	for _, matches := range candidates {
+		if len(matches) == 1 {
+			j := matches[0]
+			durations = append(durations, j.DurationSeconds)
+			baselineRates = append(baselineRates, knownBenchmarkRate(repo, j))
+		}
 	}
 
-	prevBMs, _ := o.store.ListBenchmarksForPR(ctx, pr.ID)
-	passNum := len(prevBMs) + 1
-
-	baseP50 := finding.Evidence.BaselineP50Seconds
-	baseMins := 0
-	if baseP50 > 0 {
-		baseMins = (baseP50 + 59) / 60
-	} else if runnerSwapRule(finding.RuleID) {
-		// Same duration, different price: compare billed minutes without inventing a runtime baseline.
-		baseMins = measuredBilledMins
+	if len(durations) == 0 {
+		return benchmark.ActionWait, nil
 	}
-	if finding.RuleID.RequiresTwoPassCacheBenchmark() && passNum >= 2 && conclusion == "success" {
-		cacheVerified = true
+	sort.Ints(durations)
+	baseline := durations[len(durations)/2]
+	oldRate := baselineRates[0]
+	for _, rate := range baselineRates {
+		if rate != oldRate {
+			oldRate = 0
+			break
+		}
 	}
-
-	bm := domain.PRBenchmark{
-		ID:                 obs.NewID(obs.PrefixBenchmark),
-		PRID:               pr.ID,
-		RunID:              runID,
-		PassNumber:         passNum,
-		BaselineP50Sec:     baseP50,
-		MeasuredSec:        measuredSec,
-		BaselineBilledMins: baseMins,
-		MeasuredBilledMins: measuredBilledMins,
-		CacheVerified:      cacheVerified,
-		FailedStepName:     failedStepName,
-		Conclusion:         conclusion,
-		CapturedAt:         time.Now().UTC(),
+	cacheHit := false
+	if finding.RuleID.RequiresTwoPassCacheBenchmark() && len(prev) > 0 {
+		// A warm pass must be the immediate rerun of our successful priming run.
+		primed := false
+		for _, prior := range prev {
+			if prior.ID == fmt.Sprintf("%s-%d-%d", pr.ID, runID, attempt-1) && prior.PassNumber == 1 && prior.Conclusion == "success" {
+				primed = true
+				break
+			}
+		}
+		if !primed {
+			return benchmark.ActionWait, nil
+		}
+		if measured.Conclusion == "success" {
+			cacheHit, _ = gateway.FetchBenchmarkCacheHit(ctx, repo, measured)
+		}
 	}
-	_ = o.store.RecordBenchmark(ctx, bm)
-
-	oldRate, newRate := benchmarkRates(ctx, repo, finding)
-	monthlyRuns := 100.0
-	if finding.Evidence.SampledRunsCount > 0 && finding.Evidence.ObservationDays > 0 {
-		monthlyRuns = float64(finding.Evidence.SampledRunsCount) * 30.0 / float64(finding.Evidence.ObservationDays)
+	failedStep := ""
+	for _, step := range measured.Steps {
+		if step.Conclusion == "failure" {
+			failedStep = step.Name
+			break
+		}
 	}
-
-	outcome, evalErr := benchmark.EvaluateBenchmarkRun(ctx, benchmark.EvaluationInput{
-		PR:                         pr,
-		Finding:                    finding,
-		Benchmark:                  bm,
-		BaselineRatePerMinUSD:      oldRate,
-		NewRatePerMinUSD:           newRate,
-		MonthlyRunsEstimate:        monthlyRuns,
-		HistoricalStepFlakeRatePct: historicalFlakeRates,
-	})
-	if evalErr != nil {
-		return benchmark.ActionWait, evalErr
+	bm := domain.PRBenchmark{ID: deliveryID, PRID: pr.ID, RunID: runID, PassNumber: len(prev) + 1, BaselineP50Sec: baseline, MeasuredSec: measured.DurationSeconds, BaselineBilledMins: (baseline + 59) / 60, MeasuredBilledMins: measured.BilledMinutes, CacheVerified: cacheHit, FailedStepName: failedStep, Conclusion: measured.Conclusion, CapturedAt: time.Now().UTC()}
+	// A monthly projection requires a known observation window.
+	monthly := 0.0 // No observed window is supplied here; omit a monthly projection.
+	outcome, err := benchmark.EvaluateBenchmarkRun(ctx, benchmark.EvaluationInput{PR: pr, Finding: finding, Benchmark: bm, BaselineRatePerMinUSD: oldRate, NewRatePerMinUSD: knownBenchmarkRate(repo, measured), MonthlyRunsEstimate: monthly})
+	if err != nil {
+		return benchmark.ActionWait, err
 	}
-
-	_ = o.store.UpsertOptimizationPR(ctx, outcome.UpdatedPR)
-	parts := strings.SplitN(repo.FullName, "/", 2)
-	if len(parts) != 2 {
-		return outcome.Action, nil
+	if err = o.store.RecordBenchmark(ctx, bm); err != nil {
+		return benchmark.ActionWait, err
 	}
-	owner, repoName := parts[0], parts[1]
-
+	owner, name, ok := strings.Cut(repo.FullName, "/")
+	if !ok {
+		return benchmark.ActionWait, nil
+	}
 	switch outcome.Action {
 	case benchmark.ActionTriggerWarmRerun:
-		_ = o.gh.RerunSingleWorkflow(ctx, repo.InstallationID, owner, repoName, runID)
+		err = o.gh.RerunSingleWorkflow(ctx, repo.InstallationID, owner, name, runID)
 	case benchmark.ActionPromoteReadyForReview:
 		o.confidence.RecordBenchmark(pr.RuleID, "github-actions", true, outcome.UpdatedPR.VerifiedDeltaPct)
-		badge := o.confidence.RenderConfidenceBadge(pr.RuleID, "github-actions")
-		updatedBody := benchmark.RenderPRBody(repo.FullName, finding, outcome.UpdatedPR, &bm, badge)
-		_ = o.gh.UpdatePRBody(ctx, repo.InstallationID, owner, repoName, pr.GitHubPRNumber, updatedBody)
-		_ = o.gh.PromoteDraftPRReady(ctx, repo.InstallationID, owner, repoName, pr.GitHubPRNumber)
+		body := benchmark.RenderPRBody(repo.FullName, finding, outcome.UpdatedPR, &bm, o.confidence.RenderConfidenceBadge(pr.RuleID, "github-actions"))
+		if err = o.gh.UpdatePRBody(ctx, repo.InstallationID, owner, name, pr.GitHubPRNumber, body); err == nil {
+			err = o.gh.PromoteDraftPRReady(ctx, repo.InstallationID, owner, name, pr.GitHubPRNumber)
+		}
 	case benchmark.ActionAutoCloseAndSuppress:
-		o.confidence.RecordBenchmark(pr.RuleID, "github-actions", false, 0)
-		_ = o.store.UpdateFindingStatus(ctx, finding.ID, domain.FindingOpen, nil)
-		_ = o.gh.ClosePRWithComment(ctx, repo.InstallationID, owner, repoName, pr.GitHubPRNumber,
-			"🛡️ **TrimCI Silent Self-Check:** "+outcome.Reason)
+		err = o.gh.ClosePRWithComment(ctx, repo.InstallationID, owner, name, pr.GitHubPRNumber, "TrimCI check: "+outcome.Reason)
 	}
-
+	if err != nil {
+		return benchmark.ActionWait, err
+	}
+	if err = o.store.UpsertOptimizationPR(ctx, outcome.UpdatedPR); err != nil {
+		return benchmark.ActionWait, err
+	}
 	return outcome.Action, nil
 }
 
-func runnerSwapRule(rule domain.RuleID) bool {
-	switch rule {
-	case domain.RuleMacOSWindowsOverkill, domain.RuleARM64RunnerArbitrage, domain.RuleOversizedRunnerRightsize:
-		return true
+// Only explicit known runner labels or configured rates can support a cost claim.
+func knownBenchmarkRate(repo domain.Repository, job domain.WorkflowJob) float64 {
+	if !repo.IsPrivate || len(job.RunnerLabels) == 0 {
+		return 0
+	}
+	for _, label := range job.RunnerLabels {
+		for key, rate := range repo.Config.CustomRunnerRatesPerMin {
+			if strings.EqualFold(key, label) && rate > 0 {
+				return rate
+			}
+		}
+	}
+	for _, label := range job.RunnerLabels {
+		if strings.EqualFold(label, "self-hosted") {
+			return 0
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(job.RunnerLabels[0])) {
+	case "ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04", "windows-latest", "windows-2022", "windows-2025", "macos-latest", "macos-13", "macos-14", "macos-15":
+		return job.RatePerMinUSD
 	default:
-		return false
+		return 0
 	}
-}
-
-func benchmarkRates(ctx context.Context, repo domain.Repository, finding domain.Finding) (float64, float64) {
-	oldLabel := strings.TrimSpace(finding.Patch.CurrentRunner)
-	newLabel := strings.TrimSpace(finding.Patch.RecommendedRunner)
-	if oldLabel == "" {
-		oldLabel = "ubuntu-latest"
-	}
-	if newLabel == "" {
-		newLabel = oldLabel
-	}
-	oldSpec := pricing.ResolveRunnerSpec(ctx, []string{oldLabel}, repo.IsPrivate, repo.Config.CustomRunnerRatesPerMin)
-	newSpec := pricing.ResolveRunnerSpec(ctx, []string{newLabel}, repo.IsPrivate, repo.Config.CustomRunnerRatesPerMin)
-	return oldSpec.RatePerMinUSD, newSpec.RatePerMinUSD
 }
 
 func (o *Orchestrator) countActiveRepoPRs(ctx context.Context, repoID int64) int {
@@ -530,34 +610,6 @@ func (o *Orchestrator) countActiveRepoPRs(ctx context.Context, repoID int64) int
 		}
 	}
 	return count
-}
-
-func (o *Orchestrator) enforcePrivateRepoLimit(ctx context.Context, owner string, repo domain.Repository) error {
-	if existing, err := o.store.GetRepository(ctx, repo.ID); err == nil && existing.ID == repo.ID {
-		return nil
-	}
-	plan := domain.PlanFree
-	if org, err := o.store.GetOrganizationByLogin(ctx, owner); err == nil && org.Plan.IsValid() {
-		plan = org.Plan
-	}
-	limit := plan.MaxPrivateRepos()
-	if limit < 0 {
-		return nil
-	}
-	repos, _ := o.store.ListRepositories(ctx)
-	count := 0
-	for _, existing := range repos {
-		if !existing.IsPrivate || !existing.IsEnabled {
-			continue
-		}
-		if parts := strings.SplitN(existing.FullName, "/", 2); len(parts) == 2 && strings.EqualFold(parts[0], owner) {
-			count++
-		}
-	}
-	if count >= limit {
-		return apperr.New(apperr.CodeForbidden, "ghapp.enforcePrivateRepoLimit", "this plan's private repository limit is reached")
-	}
-	return nil
 }
 
 // Match by run ID as job names are only unique within a workflow.

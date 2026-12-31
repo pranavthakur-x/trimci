@@ -87,6 +87,7 @@ type LiveGitHubGateway struct {
 	mu            sync.RWMutex
 	cfg           LiveGatewayConfig
 	logHTTPClient *http.Client
+	appConfigured bool
 }
 
 // NewLiveGitHubGateway constructs a production GitHub REST + GraphQL gateway.
@@ -103,26 +104,76 @@ func NewLiveGitHubGateway(cfg LiveGatewayConfig) *LiveGitHubGateway {
 	if logHC == nil {
 		logHC = guard.NewSSRFSafeHTTPClient(25 * time.Second)
 	}
-	return &LiveGitHubGateway{cfg: cfg, logHTTPClient: logHC}
+	cfg.PrivateKeyPEM = append([]byte(nil), cfg.PrivateKeyPEM...)
+	return &LiveGitHubGateway{cfg: cfg, logHTTPClient: logHC, appConfigured: validAppKey(cfg.AppID, cfg.PrivateKeyPEM)}
 }
 
-// ConfigureApp hot-loads GitHub App credentials without requiring a server restart.
-func (g *LiveGitHubGateway) ConfigureApp(appID int64, privateKeyPEM []byte) {
+// validAppKey parses signing material once when credentials enter the gateway.
+func validAppKey(appID int64, key []byte) bool {
+	if appID <= 0 || len(key) == 0 || len(key) > 64*1024 {
+		return false
+	}
+	_, err := ghinstallation.NewAppsTransport(http.DefaultTransport, appID, key)
+	return err == nil
+}
+
+// ConfigureAppIfUnset installs valid credentials without replacing an existing App.
+func (g *LiveGitHubGateway) ConfigureAppIfUnset(appID int64, privateKeyPEM []byte) bool {
+	if !validAppKey(appID, privateKeyPEM) {
+		return false
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if appID > 0 && len(privateKeyPEM) > 0 {
-		g.cfg.AppID = appID
-		cp := make([]byte, len(privateKeyPEM))
-		copy(cp, privateKeyPEM)
-		g.cfg.PrivateKeyPEM = cp
+	if g.appConfigured || len(g.cfg.PrivateKeyPEM) > 0 || (g.cfg.AppID > 0 && g.cfg.AppID != appID) {
+		return false
 	}
+	g.cfg.AppID = appID
+	g.cfg.PrivateKeyPEM = append([]byte(nil), privateKeyPEM...)
+	g.appConfigured = true
+	return true
 }
 
-// AppConfigured reports whether GitHub App JWT/Installation credentials are loaded.
+// ConfigureApp remains for callers configuring a previously empty gateway.
+func (g *LiveGitHubGateway) ConfigureApp(appID int64, privateKeyPEM []byte) {
+	g.ConfigureAppIfUnset(appID, privateKeyPEM)
+}
+
+// AppConfigured reports whether valid GitHub App signing material is loaded.
 func (g *LiveGitHubGateway) AppConfigured() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return g.cfg.AppID > 0 && len(g.cfg.PrivateKeyPEM) > 0
+	return g.appConfigured
+}
+
+// ActiveAppID exposes the non-secret configured App identity.
+func (g *LiveGitHubGateway) ActiveAppID() int64 {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.cfg.AppID
+}
+
+// VerifyInstallationAccess confirms that GitHub accepts the App key for this installation.
+func (g *LiveGitHubGateway) VerifyInstallationAccess(ctx context.Context, installationID int64) error {
+	cfg := g.snapshotConfig()
+	if !g.AppConfigured() || installationID <= 0 {
+		return fmt.Errorf("GitHub App signing is unavailable")
+	}
+	base := http.DefaultTransport
+	if cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil {
+		base = cfg.HTTPClient.Transport
+	}
+	transport, err := ghinstallation.New(base, cfg.AppID, installationID, cfg.PrivateKeyPEM)
+	if err != nil {
+		return fmt.Errorf("GitHub App signing is unavailable")
+	}
+	if cfg.BaseAPIURL != "" {
+		transport.BaseURL = strings.TrimRight(cfg.BaseAPIURL, "/")
+	}
+	token, err := transport.Token(ctx)
+	if err != nil || token == "" {
+		return fmt.Errorf("GitHub App installation authentication failed")
+	}
+	return nil
 }
 
 // WithPersonalToken returns a shallow clone overriding PersonalToken for user-OAuth-backed calls.
@@ -363,6 +414,7 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 	if tErr != nil || tree == nil {
 		return domain.Repository{}, nil, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.FetchRepositorySnapshot", "Could not read the complete workflow tree.", tErr)
 	}
+	hasActionLock := false
 	if tree.GetTruncated() {
 		// Large monorepo (>100k tree entries): list .github/workflows directly.
 		_, dirItems, dirResp, dirErr := gh.Repositories.GetContents(ctx, owner, repoName, ".github/workflows", &github.RepositoryContentGetOptions{Ref: defaultBranch})
@@ -375,6 +427,9 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 				continue
 			}
 			wfPath := item.GetPath()
+			if wfPath == actionLockPath {
+				hasActionLock = true
+			}
 			if !strings.HasSuffix(wfPath, ".yml") && !strings.HasSuffix(wfPath, ".yaml") {
 				continue
 			}
@@ -397,7 +452,9 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 		for _, entry := range tree.Entries {
 			p := entry.GetPath()
 			switch p {
-			case "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock",
+			case actionLockPath:
+				hasActionLock = entry.GetType() == "blob"
+			case "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock",
 				"requirements.txt", "poetry.lock", "uv.lock", "go.sum", "Cargo.lock":
 				repo.RootLockfiles = append(repo.RootLockfiles, p)
 			case ".trimci.yml", ".trimci.yaml":
@@ -437,6 +494,12 @@ func (g *LiveGitHubGateway) FetchRepositorySnapshot(
 		}
 	}
 
+	if hasActionLock {
+		if raw, _, err := fetchRawRepoFile(ctx, gh, owner, repoName, actionLockPath, defaultBranch); err == nil {
+			AttachActionLocks(workflows, raw)
+		}
+	}
+
 	// Best-effort Branch Protection + Repository Rulesets governance check (requires repo admin/read perms; safe fallback on 403/404).
 	if prot, pResp, pErr := gh.Repositories.GetBranchProtection(ctx, owner, repoName, defaultBranch); pErr == nil && prot != nil {
 		g.recordRate(installationID, pResp)
@@ -471,9 +534,11 @@ func fetchRawRepoFile(ctx context.Context, gh *github.Client, owner, repo, path,
 }
 
 func runFromGitHub(repo domain.Repository, wr *github.WorkflowRun) domain.WorkflowRun {
-	isFork := wr.HeadRepository != nil && wr.Repository != nil && wr.HeadRepository.GetID() != wr.Repository.GetID()
+	// Missing repository metadata on a PR is ambiguous; treat it as untrusted fork data.
+	prEvent := wr.GetEvent() == "pull_request" || wr.GetEvent() == "pull_request_target"
+	isFork := prEvent && (wr.HeadRepository == nil || wr.Repository == nil || wr.HeadRepository.GetID() <= 0 || wr.Repository.GetID() <= 0 || wr.HeadRepository.GetID() != wr.Repository.GetID())
 	var prNum int
-	if len(wr.PullRequests) > 0 && wr.PullRequests[0] != nil {
+	if len(wr.PullRequests) == 1 && wr.PullRequests[0] != nil {
 		prNum = wr.PullRequests[0].GetNumber()
 	}
 	return domain.WorkflowRun{
@@ -493,6 +558,15 @@ func runFromGitHub(repo domain.Repository, wr *github.WorkflowRun) domain.Workfl
 		StartedAt:    wr.GetRunStartedAt().Time,
 		CompletedAt:  wr.GetUpdatedAt().Time,
 	}
+}
+
+// compatiblePriorAttempt rejects incomplete or ambiguous retry metadata before sampling logs.
+func compatiblePriorAttempt(repo domain.Repository, current domain.WorkflowRun, prior *github.WorkflowRun) bool {
+	if prior == nil || current.HeadSHA == "" || current.RunAttempt < 2 {
+		return false
+	}
+	p := runFromGitHub(repo, prior)
+	return !p.IsForkPR && !current.IsForkPR && p.ID == current.ID && p.RunAttempt == current.RunAttempt-1 && p.Status == "completed" && p.HeadSHA == current.HeadSHA && p.HeadBranch == current.HeadBranch && p.Event == current.Event && p.WorkflowID == current.WorkflowID
 }
 
 func jobFromGitHub(ctx context.Context, repo domain.Repository, dRun domain.WorkflowRun, gj *github.WorkflowJob) (domain.WorkflowJob, bool) {
@@ -567,6 +641,7 @@ func (g *LiveGitHubGateway) FetchCompletedRun(ctx context.Context, repo domain.R
 	}
 	run := runFromGitHub(repo, wr)
 	var jobs []domain.WorkflowJob
+	sampled := 0
 	for page := 1; page != 0; {
 		result, response, err := gh.Actions.ListWorkflowJobs(ctx, owner, name, runID, &github.ListWorkflowJobsOptions{Filter: "latest", ListOptions: github.ListOptions{PerPage: 100, Page: page}})
 		g.recordRate(repo.InstallationID, response)
@@ -577,7 +652,17 @@ func (g *LiveGitHubGateway) FetchCompletedRun(ctx context.Context, repo domain.R
 			if gj == nil || gj.GetRunID() != runID || gj.GetStatus() != "completed" || int(gj.GetRunAttempt()) != run.RunAttempt {
 				return domain.WorkflowRun{}, nil, apperr.New(apperr.CodeUpstreamGitHub, "ghapp.FetchCompletedRun", "workflow jobs changed during collection")
 			}
-			job, _ := jobFromGitHub(ctx, repo, run, gj)
+			job, hasCache := jobFromGitHub(ctx, repo, run, gj)
+			if !run.IsForkPR && sampled < 6 && (hasCache || job.Conclusion == "failure") {
+				sampled++
+				if u, lr, le := gh.Actions.GetWorkflowJobLogs(ctx, owner, name, job.ID, 2); le == nil && u != nil {
+					g.recordRate(repo.InstallationID, lr)
+					if parsed, ok := streamAndParseSignedLogURL(ctx, g.logHTTPClient, u.String(), logparser.LogContext{RepoID: repo.ID, WorkflowID: run.WorkflowID, JobID: job.ID, JobName: job.Name}); ok {
+						job.Signals = parsed.Signals
+						job.Probe = parsed.Probe
+					}
+				}
+			}
 			jobs = append(jobs, job)
 		}
 		page = response.NextPage
@@ -635,6 +720,7 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 
 	sampledLogs := 0
 	const maxStratifiedLogs = 6
+	previousLookups := 0
 
 	if wfRuns != nil {
 		for _, wr := range wfRuns.WorkflowRuns {
@@ -661,13 +747,13 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 			}
 
 			for _, gj := range ghJobs.Jobs {
-				if gj == nil {
+				if gj == nil || gj.GetRunID() != dRun.ID || int(gj.GetRunAttempt()) != dRun.RunAttempt || gj.GetStatus() != "completed" {
 					continue
 				}
 				dJob, hasCacheStep := jobFromGitHub(ctx, repo, dRun, gj)
 
 				// Stratified zero-disk log sampling for cache hit/miss & Tier-2 probe extraction!
-				if hasCacheStep && !dRun.IsForkPR && sampledLogs < maxStratifiedLogs {
+				if (hasCacheStep || dJob.Conclusion == "failure") && !dRun.IsForkPR && sampledLogs < maxStratifiedLogs {
 					sampledLogs++
 					if logURL, lResp, lErr := gh.Actions.GetWorkflowJobLogs(ctx, owner, repoName, dJob.ID, 2); lErr == nil && logURL != nil {
 						g.recordRate(installationID, lResp)
@@ -678,6 +764,7 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 							JobName:    dJob.Name,
 						}); ok {
 							cacheEvents = append(cacheEvents, parsedLog.CacheEvents...)
+							dJob.Signals = parsedLog.Signals
 							if parsedLog.Probe != nil {
 								dJob.Probe = parsedLog.Probe
 							}
@@ -686,6 +773,37 @@ func (g *LiveGitHubGateway) FetchRecentTelemetry(
 				}
 
 				jobs = append(jobs, dJob)
+			}
+			// Bound historical lookups to the immediately preceding attempt of at most four runs.
+			// Each job has its own GitHub ID and attempt, so these do not duplicate latest jobs.
+			if dRun.RunAttempt > 1 && !dRun.IsForkPR && previousLookups < 4 {
+				previousLookups++
+				prior, rr, pe := gh.Actions.GetWorkflowRunAttempt(ctx, owner, repoName, dRun.ID, dRun.RunAttempt-1, nil)
+				g.recordRate(installationID, rr)
+				if pe == nil && compatiblePriorAttempt(repo, dRun, prior) {
+					pr := runFromGitHub(repo, prior)
+					pj, jr, je := gh.Actions.ListWorkflowJobsAttempt(ctx, owner, repoName, dRun.ID, int64(pr.RunAttempt), &github.ListOptions{PerPage: 100})
+					g.recordRate(installationID, jr)
+					if je == nil && pj != nil && int(pj.GetTotalCount()) <= len(pj.Jobs) {
+						runs = append(runs, pr)
+						for _, gj := range pj.Jobs {
+							if gj == nil || gj.GetRunID() != pr.ID || int(gj.GetRunAttempt()) != pr.RunAttempt || gj.GetStatus() != "completed" {
+								continue
+							}
+							dj, _ := jobFromGitHub(ctx, repo, pr, gj)
+							if dj.Conclusion == "failure" && sampledLogs < maxStratifiedLogs {
+								sampledLogs++
+								if u, lr, le := gh.Actions.GetWorkflowJobLogs(ctx, owner, repoName, dj.ID, 2); le == nil && u != nil {
+									g.recordRate(installationID, lr)
+									if parsed, ok := streamAndParseSignedLogURL(ctx, g.logHTTPClient, u.String(), logparser.LogContext{RepoID: repo.ID, WorkflowID: pr.WorkflowID, JobID: dj.ID, JobName: dj.Name}); ok {
+										dj.Signals = parsed.Signals
+									}
+								}
+							}
+							jobs = append(jobs, dj)
+						}
+					}
+				}
 			}
 		}
 	}

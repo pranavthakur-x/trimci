@@ -71,7 +71,7 @@ jobs:
 					call.Function.Arguments = `{"jobs":["` + tc.selection + `"]}`
 					reply.ToolCalls = []toolCall{call}
 				} else {
-					for _, v := range []string{"actions/checkout", "npm ci", "original_steps", "job-1"} {
+					for _, v := range []string{"actions/checkout", "npm ci", "original_steps", "job-1", "sha_pinned", "credential_persistence_disabled", "permissions"} {
 						if !strings.Contains(string(raw), v) {
 							t.Errorf("missing job detail %q", v)
 						}
@@ -89,5 +89,77 @@ jobs:
 				t.Fatalf("wrong source anchor: %+v", review)
 			}
 		})
+	}
+}
+
+func TestDynamicProviderClientAndModelDiscovery(t *testing.T) {
+	ctx := context.Background()
+	if got := NormalizeBaseURL("https://octopusx.ai/v1/chat/completions/"); got != "https://octopusx.ai/v1" {
+		t.Fatalf("NormalizeBaseURL got %q", got)
+	}
+
+	var sawMaxTokens, sawEffort, sawStreamFalse atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "gpt-6-astra"},
+					{"id": "deepseek-v4.1-flash-1017"},
+				},
+			})
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["max_tokens"] != nil {
+				sawMaxTokens.Store(true)
+			}
+			if body["reasoning_effort"] == "low" {
+				sawEffort.Store(true)
+			}
+			if s, ok := body["stream"].(bool); ok && !s {
+				sawStreamFalse.Store(true)
+			}
+			if body["model"] == "disabled-model" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    "token_model_disabled",
+						"message": "Model disabled-model is not enabled for this token",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": "OK"}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	c := Client{
+		Provider:        "octopusx",
+		BaseURL:         server.URL + "/v1/chat/completions",
+		APIKey:          "test-token",
+		Model:           "deepseek-v4.1-flash-1017",
+		MaxTokens:       5120,
+		ReasoningEffort: "low",
+	}
+	res, err := c.TestConnection(ctx)
+	if err != nil || !res.OK || res.Reply != "OK" || len(res.AvailableModels) != 2 {
+		t.Fatalf("unexpected TestConnection result: %+v err=%v", res, err)
+	}
+	if !sawMaxTokens.Load() || !sawEffort.Load() || !sawStreamFalse.Load() {
+		t.Fatalf("expected max_tokens=%v reasoning_effort=%v stream=false=%v", sawMaxTokens.Load(), sawEffort.Load(), sawStreamFalse.Load())
+	}
+
+	c.Model = "disabled-model"
+	failRes, failErr := c.TestConnection(ctx)
+	if failErr == nil || failRes.OK || !strings.Contains(failRes.Error, "not enabled for this token") || !strings.Contains(failRes.Error, "gpt-6-astra") {
+		t.Fatalf("expected helpful token routing diagnostic, got %+v err=%v", failRes, failErr)
 	}
 }

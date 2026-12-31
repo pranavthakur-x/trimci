@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/trimci/trimci/internal/apperr"
@@ -65,6 +66,12 @@ func (p *PostgresStore) ClaimWebhookDelivery(ctx context.Context, deliveryID, ev
 		return false, apperr.Wrap(apperr.CodeInternal, "store.ClaimWebhookDelivery", "db insert failed", qErr)
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// ReleaseWebhookDelivery permits GitHub to retry a failed enqueue.
+func (p *PostgresStore) ReleaseWebhookDelivery(ctx context.Context, id string) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM webhook_deliveries WHERE delivery_id=$1`, id)
+	return err
 }
 
 func (p *PostgresStore) UpsertOrganization(ctx context.Context, org domain.Organization) (err error) {
@@ -293,18 +300,44 @@ func (p *PostgresStore) UpsertWorkflowFile(ctx context.Context, wf domain.Workfl
 	ctx, span := obs.StartSpan(ctx, "store.PostgresStore.UpsertWorkflowFile")
 	defer span.End(&err)
 
+	return putWorkflow(ctx, p.pool, wf)
+}
+
+// Serialize competing full syncs and ensure dashboard readers never see a partial snapshot.
+func (p *PostgresStore) ReplaceWorkflowFiles(ctx context.Context, repoID int64, files []domain.WorkflowFile) error {
+	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT id FROM repositories WHERE id=$1 FOR UPDATE", repoID); err != nil {
+			return err
+		}
+		paths := make([]string, 0, len(files))
+		for _, wf := range files {
+			wf.RepoID = repoID
+			if err := putWorkflow(ctx, tx, wf); err != nil {
+				return err
+			}
+			paths = append(paths, wf.Path)
+		}
+		_, err := tx.Exec(ctx, "DELETE FROM workflow_files WHERE repo_id=$1 AND path <> ALL($2::text[])", repoID, paths)
+		return err
+	})
+}
+
+func putWorkflow(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, wf domain.WorkflowFile) error {
 	if wf.ID == "" {
 		wf.ID = obs.NewID("wf")
 	}
-	_, qErr := p.pool.Exec(ctx, `
-		INSERT INTO workflow_files (id, repo_id, path, github_workflow_id, content_sha, raw_yaml, last_synced_at)
-		VALUES ($1,$2,$3,$4,$5,$6,now())
+	_, qErr := db.Exec(ctx, `
+		INSERT INTO workflow_files (id, repo_id, path, github_workflow_id, content_sha, raw_yaml, action_locks, last_synced_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,now())
 		ON CONFLICT (repo_id, path) DO UPDATE SET
 			github_workflow_id = EXCLUDED.github_workflow_id,
 			content_sha = EXCLUDED.content_sha,
 			raw_yaml = EXCLUDED.raw_yaml,
+			action_locks = EXCLUDED.action_locks,
 			last_synced_at = now()
-	`, wf.ID, wf.RepoID, wf.Path, wf.GitHubWorkflowID, wf.ContentSHA, wf.RawYAML)
+	`, wf.ID, wf.RepoID, wf.Path, wf.GitHubWorkflowID, wf.ContentSHA, wf.RawYAML, wf.ActionLocks)
 	if qErr != nil {
 		return apperr.Wrap(apperr.CodeInternal, "store.UpsertWorkflowFile", "upsert failed", qErr)
 	}
@@ -316,7 +349,7 @@ func (p *PostgresStore) ListWorkflowFiles(ctx context.Context, repoID int64) (ou
 	defer span.End(&err)
 
 	rows, qErr := p.pool.Query(ctx, `
-		SELECT id, repo_id, path, github_workflow_id, content_sha, raw_yaml, last_synced_at
+		SELECT id, repo_id, path, github_workflow_id, content_sha, raw_yaml, action_locks, last_synced_at
 		FROM workflow_files WHERE repo_id = $1 ORDER BY path ASC`, repoID)
 	if qErr != nil {
 		return nil, apperr.Wrap(apperr.CodeInternal, "store.ListWorkflowFiles", "query failed", qErr)
@@ -324,12 +357,12 @@ func (p *PostgresStore) ListWorkflowFiles(ctx context.Context, repoID int64) (ou
 	defer rows.Close()
 	for rows.Next() {
 		var wf domain.WorkflowFile
-		if sErr := rows.Scan(&wf.ID, &wf.RepoID, &wf.Path, &wf.GitHubWorkflowID, &wf.ContentSHA, &wf.RawYAML, &wf.LastSyncedAt); sErr != nil {
+		if sErr := rows.Scan(&wf.ID, &wf.RepoID, &wf.Path, &wf.GitHubWorkflowID, &wf.ContentSHA, &wf.RawYAML, &wf.ActionLocks, &wf.LastSyncedAt); sErr != nil {
 			return nil, apperr.Wrap(apperr.CodeInternal, "store.ListWorkflowFiles", "scan failed", sErr)
 		}
 		out = append(out, wf)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (p *PostgresStore) RecordWorkflowRuns(ctx context.Context, runs []domain.WorkflowRun) (err error) {
@@ -392,6 +425,10 @@ func (p *PostgresStore) RecordWorkflowJobs(ctx context.Context, jobs []domain.Wo
 	for _, j := range jobs {
 		labelsJSON, _ := json.Marshal(j.RunnerLabels)
 		stepsJSON, _ := json.Marshal(j.Steps)
+		var signalsJSON []byte
+		if len(j.Signals) > 0 {
+			signalsJSON, _ = json.Marshal(j.Signals)
+		}
 		var probeJSON []byte
 		if j.Probe != nil {
 			probeJSON, _ = json.Marshal(j.Probe)
@@ -400,19 +437,22 @@ func (p *PostgresStore) RecordWorkflowJobs(ctx context.Context, jobs []domain.Wo
 			INSERT INTO workflow_jobs (
 				id, run_id, run_attempt, repo_id, workflow_id, name, runner_labels_json, runner_name,
 				os_family, arch, vcpu_estimate, is_fork_pr, status, conclusion, queue_seconds, duration_seconds,
-				billed_minutes, rate_per_min_usd, estimated_cost_usd, steps_json, probe_json, started_at, completed_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+				billed_minutes, rate_per_min_usd, estimated_cost_usd, steps_json, probe_json, started_at, completed_at, signals_json
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
 			ON CONFLICT (id, started_at) DO UPDATE SET
 				status = EXCLUDED.status,
 				conclusion = EXCLUDED.conclusion,
 				duration_seconds = EXCLUDED.duration_seconds,
 				billed_minutes = EXCLUDED.billed_minutes,
 				estimated_cost_usd = EXCLUDED.estimated_cost_usd,
-				probe_json = COALESCE(EXCLUDED.probe_json, workflow_jobs.probe_json),
+				steps_json = CASE WHEN jsonb_typeof(EXCLUDED.steps_json) = 'array' AND EXCLUDED.steps_json <> '[]'::jsonb
+                    THEN EXCLUDED.steps_json ELSE workflow_jobs.steps_json END,
+                probe_json = COALESCE(EXCLUDED.probe_json, workflow_jobs.probe_json),
+                signals_json = COALESCE(EXCLUDED.signals_json, workflow_jobs.signals_json),
 				completed_at = EXCLUDED.completed_at
 		`, j.ID, j.RunID, max(1, j.RunAttempt), j.RepoID, j.WorkflowID, j.Name, labelsJSON, j.RunnerName,
 			string(j.OS), string(j.Arch), j.VCPUEstimate, j.IsForkPR, j.Status, j.Conclusion, j.QueueSeconds, j.DurationSeconds,
-			j.BilledMinutes, j.RatePerMinUSD, j.EstimatedCostUSD, stepsJSON, probeJSON, j.StartedAt, j.CompletedAt)
+			j.BilledMinutes, j.RatePerMinUSD, j.EstimatedCostUSD, stepsJSON, probeJSON, j.StartedAt, j.CompletedAt, signalsJSON)
 		if qErr != nil {
 			return apperr.Wrap(apperr.CodeInternal, "store.RecordWorkflowJobs", "insert failed", qErr)
 		}
@@ -427,7 +467,7 @@ func (p *PostgresStore) ListWorkflowJobs(ctx context.Context, repoID int64, sinc
 	rows, qErr := p.pool.Query(ctx, `
 		SELECT id, run_id, run_attempt, repo_id, workflow_id, name, runner_labels_json, runner_name,
 			os_family, arch, vcpu_estimate, is_fork_pr, status, conclusion, queue_seconds, duration_seconds,
-			billed_minutes, rate_per_min_usd, estimated_cost_usd, steps_json, probe_json, started_at, completed_at
+			billed_minutes, rate_per_min_usd, estimated_cost_usd, steps_json, probe_json, started_at, completed_at, signals_json
 		FROM workflow_jobs WHERE repo_id = $1 AND started_at >= $2 ORDER BY started_at DESC`, repoID, since)
 	if qErr != nil {
 		return nil, apperr.Wrap(apperr.CodeInternal, "store.ListWorkflowJobs", "query failed", qErr)
@@ -436,16 +476,17 @@ func (p *PostgresStore) ListWorkflowJobs(ctx context.Context, repoID int64, sinc
 	for rows.Next() {
 		var j domain.WorkflowJob
 		var osFam, arch string
-		var labelsJSON, stepsJSON, probeJSON []byte
+		var labelsJSON, stepsJSON, probeJSON, signalsJSON []byte
 		if sErr := rows.Scan(&j.ID, &j.RunID, &j.RunAttempt, &j.RepoID, &j.WorkflowID, &j.Name, &labelsJSON, &j.RunnerName,
 			&osFam, &arch, &j.VCPUEstimate, &j.IsForkPR, &j.Status, &j.Conclusion, &j.QueueSeconds, &j.DurationSeconds,
-			&j.BilledMinutes, &j.RatePerMinUSD, &j.EstimatedCostUSD, &stepsJSON, &probeJSON, &j.StartedAt, &j.CompletedAt); sErr != nil {
+			&j.BilledMinutes, &j.RatePerMinUSD, &j.EstimatedCostUSD, &stepsJSON, &probeJSON, &j.StartedAt, &j.CompletedAt, &signalsJSON); sErr != nil {
 			return nil, apperr.Wrap(apperr.CodeInternal, "store.ListWorkflowJobs", "scan failed", sErr)
 		}
 		j.OS = domain.RunnerOS(osFam)
 		j.Arch = domain.RunnerArch(arch)
 		_ = json.Unmarshal(labelsJSON, &j.RunnerLabels)
 		_ = json.Unmarshal(stepsJSON, &j.Steps)
+		_ = json.Unmarshal(signalsJSON, &j.Signals)
 		if len(probeJSON) > 0 {
 			var pm domain.ProbeMetrics
 			if json.Unmarshal(probeJSON, &pm) == nil {

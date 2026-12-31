@@ -1,20 +1,22 @@
 package web
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/sha256"
-	"embed"
 	"encoding/binary"
 	"encoding/json"
-	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/trimci/trimci/internal/analyzer"
 	"github.com/trimci/trimci/internal/apperr"
+	"github.com/trimci/trimci/internal/assist"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/ghapp"
 	"github.com/trimci/trimci/internal/guard"
@@ -22,10 +24,8 @@ import (
 	"github.com/trimci/trimci/internal/patcher"
 	"github.com/trimci/trimci/internal/queue"
 	"github.com/trimci/trimci/internal/store"
+	"github.com/trimci/trimci/internal/teams"
 )
-
-//go:embed templates/portal.html static/*
-var templateFS embed.FS
 
 // ServerConfig holds secrets and dependencies for the single-binary HTTP + Webhook + Embedded Web UI server.
 type ServerConfig struct {
@@ -39,14 +39,17 @@ type ServerConfig struct {
 	GitHubWebBaseURL    string
 	SessionSecret       string
 	StripeSecretKey     string
-	StripePricePro      string
-	StripePriceTeam     string
+	StripePriceCredits  string
 	PublicBaseURL       string
-	OpenAIAPIKey        string
-	OpenAIBaseURL       string
-	OpenAIModel         string
-	PublicRatePerSec    float64
+	OpenAIAPIKey          string
+	OpenAIBaseURL         string
+	OpenAIModel           string
+	OpenAIMaxTokens       int
+	OpenAIReasoningEffort string
+	OnAIConfigChange      func(assist.Client)
+	PublicRatePerSec      float64
 	PublicBurst         int
+	Teams               *teams.Service
 	Store               store.Store
 	Queue               queue.Queue
 	Analyzer            *analyzer.Engine
@@ -57,14 +60,24 @@ type ServerConfig struct {
 // Server serves GitHub webhooks, Stripe webhooks, health probes, JSON APIs, and the embedded 5-pane Web Control Plane.
 type Server struct {
 	cfg           ServerConfig
-	tmpl          *template.Template
 	mux           *http.ServeMux
 	ipLimiter     *guard.IPRateLimiter
 	aiLimiter     *guard.IPRateLimiter
 	fallbackStore store.Store
+	teams         *teams.Service
+	reviews       reviewState
 
 	authMu    sync.RWMutex
 	authState dynamicAuthConfig
+
+	aiMu         sync.RWMutex
+	aiState      persistedAIConfig
+	aiDynamicSet bool
+
+	aiModelsMu       sync.Mutex
+	aiModelsCache    []string
+	aiModelsCachedAt time.Time
+	aiModelsBaseURL  string
 
 	tokenMu    sync.RWMutex
 	userTokens map[string]storedUserToken
@@ -89,14 +102,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if burst <= 0 {
 		burst = 20
 	}
-	tmpl, err := template.ParseFS(templateFS, "templates/portal.html")
-	if err != nil {
-		return nil, apperr.Wrap(apperr.CodeInternal, "web.NewServer", "failed parsing embedded portal.html", err)
-	}
 
 	s := &Server{
 		cfg:           cfg,
-		tmpl:          tmpl,
 		mux:           http.NewServeMux(),
 		ipLimiter:     guard.NewIPRateLimiter(rate, burst, 10_000),
 		aiLimiter:     guard.NewIPRateLimiter(1.0/12, 5, 10000),
@@ -110,6 +118,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		},
 		userTokens: make(map[string]storedUserToken),
 	}
+	s.teams = cfg.Teams
+	if s.teams == nil {
+		s.teams = teams.New(s.activeStore())
+	}
 	s.loadPersistedGitHubAppConfig()
 	s.registerRoutes()
 	return s, nil
@@ -121,38 +133,32 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) registerRoutes() {
-	staticFS := http.FileServerFS(templateFS)
-	s.mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store, must-revalidate")
-		staticFS.ServeHTTP(w, r)
-	}))
+	s.registerTeamRoutes()
+	s.registerInvestigationRoutes()
+
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
-	s.mux.HandleFunc("GET /", s.handleLedgerScreen)
-	s.mux.HandleFunc("GET /audit", s.handleAuditScreen)
-	s.mux.HandleFunc("POST /audit", s.handleAuditSubmit)
-	s.mux.HandleFunc("GET /settings", s.handleSettingsScreen)
+	s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	s.mux.HandleFunc("GET /api/v1/dashboard", s.handleAPIDashboard)
-	s.mux.HandleFunc("POST /api/v1/demo/seed", s.handleAPIDemoSeed)
 	s.mux.HandleFunc("POST /api/v1/findings/action", s.handleAPIFindingAction)
-	s.mux.HandleFunc("POST /api/v1/audit-github", s.handleAPIAuditGitHub)
 	s.mux.HandleFunc("POST /api/v1/firewall/evaluate", s.handleAPIFirewallEvaluate)
 	s.mux.HandleFunc("POST /api/v1/analyze-yaml", s.handleAPIAnalyzeYAML)
 	s.mux.HandleFunc("GET /auth/github", s.handleAuthGitHub)
 	s.mux.HandleFunc("GET /auth/github/callback", s.handleAuthCallback)
-	s.mux.HandleFunc("GET /auth/github/manifest-callback", s.handleAuthManifestCallback)
 	s.mux.HandleFunc("GET /auth/github/install", s.handleAuthGitHubInstall)
 	s.mux.HandleFunc("GET /auth/github/setup", s.handleAuthGitHubSetup)
-	s.mux.HandleFunc("POST /auth/dev-login", s.handleAuthDevLogin)
-	s.mux.HandleFunc("GET /auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("POST /auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("GET /api/v1/session", s.handleAPISession)
-	s.mux.HandleFunc("POST /api/v1/github/manifest", s.handleAPIGitHubManifest)
 	s.mux.HandleFunc("GET /api/v1/github/repositories", s.handleAPIGitHubRepositories)
 	s.mux.HandleFunc("POST /api/v1/github/repositories/selection", s.handleAPIGitHubRepositorySelection)
 	s.mux.HandleFunc("POST /api/v1/billing/checkout", s.handleBillingCheckout)
 	s.mux.HandleFunc("POST /api/v1/findings/explain", s.handleAPIExplain)
 	s.mux.HandleFunc("POST /api/v1/chat", s.handleAPIChat)
-	s.mux.HandleFunc("POST /api/v1/settings/slack", s.handleAPISlackSettings)
+	s.mux.HandleFunc("GET /api/v1/ai/models", s.handleGetAIModels)
+	s.mux.HandleFunc("GET /api/v1/settings/ai", s.handleGetAISettings)
+	s.mux.HandleFunc("POST /api/v1/settings/ai", s.handleSaveAISettings)
+	s.mux.HandleFunc("POST /api/v1/settings/ai/test", s.handleTestAISettings)
+	s.mux.HandleFunc("POST /api/v1/settings/ai/models", s.handleListAIModels)
 	s.mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
 	s.mux.HandleFunc("POST /webhooks/stripe", s.handleStripeWebhook)
 }
@@ -207,99 +213,12 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
-type portalViewData struct {
-	ActiveTab      string
-	SampleYAML     string
-	AuditFindings  []domain.Finding
-	SecretWarnings []guard.SecretDetection
-	AuditError     string
-}
-
-const defaultPlaygroundYAML = `name: Web App CI
-on: [push, pull_request]
-
-jobs:
-  lint-and-build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: |
-          npm ci
-          npm run build
-`
-
-func (s *Server) handleLedgerScreen(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
-	data := portalViewData{
-		ActiveTab:  "home",
-		SampleYAML: defaultPlaygroundYAML,
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store, must-revalidate")
-	_ = s.tmpl.Execute(w, data)
-}
-
-func (s *Server) handleAuditScreen(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store, must-revalidate")
-	_ = s.tmpl.Execute(w, portalViewData{
-		ActiveTab:  "audit",
-		SampleYAML: defaultPlaygroundYAML,
-	})
-}
-
-func (s *Server) handleAuditSubmit(w http.ResponseWriter, r *http.Request) {
-	if !guard.VerifySameOriginBrowserPOST(r) {
-		writeAppError(w, apperr.New(apperr.CodeForbidden, "web.handleAuditSubmit", "cross-origin browser POST rejected by CSRF guard"))
-		return
-	}
-	if !s.ipLimiter.Allow(guard.ExtractClientIP(r), time.Now().UTC()) {
-		w.Header().Set("Retry-After", "1")
-		writeAppError(w, apperr.New(apperr.CodeRateLimited, "web.handleAuditSubmit", "per-IP audit rate limit exceeded"))
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, 2*1024*1024)
-	_ = r.ParseForm()
-	rawYAML := r.FormValue("yaml")
-
-	data := portalViewData{
-		ActiveTab:      "audit",
-		SampleYAML:     guard.ScrubSecrets(rawYAML),
-		SecretWarnings: guard.ScanHardcodedSecrets([]byte(rawYAML)),
-	}
-
-	findings, err := s.analyzeAndPatchRawYAML(r.Context(), ".github/workflows/ci.yml", []byte(rawYAML))
-	if err != nil {
-		data.AuditError = guard.ScrubSecretsAndPII(err.Error())
-	} else {
-		data.AuditFindings = findings
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store, must-revalidate")
-	_ = s.tmpl.Execute(w, data)
-}
-
-func (s *Server) handleSettingsScreen(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store, must-revalidate")
-	_ = s.tmpl.Execute(w, portalViewData{
-		ActiveTab:  "settings",
-		SampleYAML: defaultPlaygroundYAML,
-	})
-}
-
 // BackfillJobPayload is enqueued when an installation or push webhook arrives.
 type BackfillJobPayload struct {
 	InstallationID int64  `json:"installation_id"`
+	WorkspaceID    string `json:"workspace_id"`
+	RepoID         int64  `json:"repo_id"`
+	ChargeKey      string `json:"charge_key"`
 	Owner          string `json:"owner"`
 	Repo           string `json:"repo"`
 }
@@ -309,6 +228,8 @@ type BenchmarkJobPayload struct {
 	RepoID        int64  `json:"repo_id"`
 	BranchName    string `json:"branch_name"`
 	RunID         int64  `json:"run_id"`
+	Attempt       int    `json:"attempt"`
+	HeadSHA       string `json:"head_sha"`
 	Conclusion    string `json:"conclusion"`
 	DurationSec   int    `json:"duration_sec"`
 	BilledMinutes int    `json:"billed_minutes"`
@@ -354,6 +275,15 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var enqueueErr error
+	defer func() {
+		if enqueueErr != nil && s.cfg.Store != nil {
+			if releaseErr := s.cfg.Store.ReleaseWebhookDelivery(context.WithoutCancel(ctx), deliveryID); releaseErr != nil {
+				slog.Error("failed to release webhook delivery", slog.String("delivery", deliveryID), slog.Any("error", releaseErr))
+			}
+		}
+	}()
+
 	var envelope struct {
 		Action string `json:"action"`
 		Sender struct {
@@ -389,6 +319,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		WorkflowRun struct {
 			ID         int64     `json:"id"`
 			HeadBranch string    `json:"head_branch"`
+			HeadSHA    string    `json:"head_sha"`
+			Attempt    int       `json:"run_attempt"`
 			Conclusion string    `json:"conclusion"`
 			RunStarted time.Time `json:"run_started_at"`
 			UpdatedAt  time.Time `json:"updated_at"`
@@ -427,109 +359,88 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	instID := envelope.Installation.ID
-	if s.cfg.Queue != nil {
-		switch eventType {
-		case "installation":
-			if envelope.Action == "deleted" || envelope.Action == "suspend" {
-				_ = ghapp.DisableInstallation(ctx, s.cfg.Store, instID, true)
-			}
-			if envelope.Action == "unsuspend" {
-				_ = ghapp.DisableInstallation(ctx, s.cfg.Store, instID, false)
-			}
-			fallthrough
-		case "installation_repositories":
-			repos := envelope.Repositories
-			if eventType == "installation_repositories" {
-				repos = envelope.RepositoriesAdded
-			}
-			if envelope.Action == "created" || envelope.Action == "added" {
-				login := envelope.Installation.Account.Login
-				if login == "" && len(repos) > 0 {
-					if parts := strings.SplitN(repos[0].FullName, "/", 2); len(parts) == 2 {
-						login = parts[0]
-					}
-				}
-				if s.cfg.Store != nil && instID != 0 && login != "" {
-					_ = ghapp.EnsureOrgAndInstallation(ctx, s.cfg.Store, instID, envelope.Installation.Account.ID, login, domain.ModeReadOnly)
-				}
-				for _, rp := range repos {
-					parts := strings.SplitN(rp.FullName, "/", 2)
-					if len(parts) == 2 {
-						_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobRepoBackfillAndAudit, instID, BackfillJobPayload{
-							InstallationID: instID,
-							Owner:          parts[0],
-							Repo:           parts[1],
-						}, 0)
-					}
-				}
-			}
-			if envelope.Action == "removed" && s.cfg.Store != nil {
-				removed := make(map[string]bool, len(envelope.RepositoriesRemoved))
-				for _, rp := range envelope.RepositoriesRemoved {
-					removed[strings.ToLower(rp.FullName)] = true
-				}
-				if repos, lErr := s.cfg.Store.ListRepositories(ctx); lErr == nil {
-					for _, repo := range repos {
-						if removed[strings.ToLower(repo.FullName)] {
-							repo.IsEnabled = false
-							_ = s.cfg.Store.UpsertRepository(ctx, repo)
-						}
-					}
-				}
-			}
-		case "workflow_run":
-			if envelope.Action == "completed" && !ghapp.IsTrimCIBotBranch(envelope.WorkflowRun.HeadBranch) {
-				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobSavingsRecompute, instID, map[string]int64{"repo_id": envelope.Repository.ID, "run_id": envelope.WorkflowRun.ID}, 0)
-			}
-			if envelope.Action == "completed" && ghapp.IsTrimCIBotBranch(envelope.WorkflowRun.HeadBranch) {
-				dur := int(envelope.WorkflowRun.UpdatedAt.Sub(envelope.WorkflowRun.RunStarted).Seconds())
-				if dur < 0 {
-					dur = 0
-				}
-				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobBenchmarkEval, instID, BenchmarkJobPayload{
-					RepoID:        envelope.Repository.ID,
-					BranchName:    envelope.WorkflowRun.HeadBranch,
-					RunID:         envelope.WorkflowRun.ID,
-					Conclusion:    envelope.WorkflowRun.Conclusion,
-					DurationSec:   dur,
-					BilledMinutes: (dur + 59) / 60,
-				}, 0)
-			}
-		case "issues":
-			if envelope.Action == "edited" && envelope.Changes.Body.From != "" {
-				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobCheckboxAction, instID, CheckboxJobPayload{
-					RepoID:      envelope.Repository.ID,
-					IssueNumber: envelope.Issue.Number,
-					BeforeBody:  envelope.Changes.Body.From,
-					AfterBody:   envelope.Issue.Body,
-				}, 0)
-			}
-		case "pull_request":
-			if envelope.Action == "edited" && envelope.Changes.Body.From != "" {
-				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobCheckboxAction, instID, CheckboxJobPayload{
-					RepoID:     envelope.Repository.ID,
-					PRNumber:   envelope.PullRequest.Number,
-					BeforeBody: envelope.Changes.Body.From,
-					AfterBody:  envelope.PullRequest.Body,
-				}, 0)
-			}
-			if envelope.Action == "closed" && envelope.PullRequest.Merged {
-				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobSavingsRecompute, instID, map[string]any{
-					"repo_id":   envelope.Repository.ID,
-					"pr_number": envelope.PullRequest.Number,
-					"merged_at": envelope.PullRequest.MergedAt,
-				}, 0)
-			}
-			if envelope.Action == "opened" || envelope.Action == "synchronize" {
-				_, _ = s.cfg.Queue.Enqueue(ctx, queue.JobPRCostCheck, instID, map[string]any{
-					"repo_id":   envelope.Repository.ID,
-					"pr_number": envelope.PullRequest.Number,
-					"base_ref":  envelope.PullRequest.Base.Ref,
-					"head_ref":  envelope.PullRequest.Head.SHA,
-				}, 0)
+	if eventType == "installation" && (envelope.Action == "deleted" || envelope.Action == "suspend") && s.cfg.Store != nil {
+		_ = ghapp.DisableInstallation(ctx, s.cfg.Store, envelope.Installation.ID, true)
+	}
+	if eventType == "installation_repositories" && envelope.Action == "removed" && s.cfg.Store != nil {
+		removed := map[string]bool{}
+		for _, rp := range envelope.RepositoriesRemoved {
+			removed[strings.ToLower(rp.FullName)] = true
+		}
+		repos, _ := s.cfg.Store.ListRepositories(ctx)
+		for _, repo := range repos {
+			if repo.InstallationID == envelope.Installation.ID && removed[strings.ToLower(repo.FullName)] {
+				repo.IsEnabled = false
+				_ = s.cfg.Store.UpsertRepository(ctx, repo)
 			}
 		}
+	}
+	if s.cfg.Queue != nil && envelope.Repository.ID > 0 && (eventType == "workflow_run" || eventType == "pull_request") {
+		workspace, e := s.teams.WorkspaceForRepo(ctx, envelope.Repository.ID)
+		if e != nil {
+			teamError(w, e)
+			return
+		}
+		repo, e := s.activeStore().GetRepository(ctx, envelope.Repository.ID)
+		valid := e == nil && workspace != "" && repo.IsEnabled && repo.InstallationID == envelope.Installation.ID
+		if valid {
+			balance, e := s.teams.Balance(ctx, workspace)
+			if e != nil {
+				teamError(w, e)
+				return
+			}
+			if balance > 0 || (eventType == "workflow_run" && ghapp.IsTrimCIBotBranch(envelope.WorkflowRun.HeadBranch)) {
+				if eventType == "workflow_run" && envelope.Action == "completed" {
+					if ghapp.IsTrimCIBotBranch(envelope.WorkflowRun.HeadBranch) {
+						duration := int(envelope.WorkflowRun.UpdatedAt.Sub(envelope.WorkflowRun.RunStarted).Seconds())
+						if duration < 0 {
+							duration = 0
+						}
+						_, enqueueErr = s.cfg.Queue.Enqueue(ctx, queue.JobBenchmarkEval, envelope.Installation.ID, BenchmarkJobPayload{RepoID: envelope.Repository.ID, BranchName: envelope.WorkflowRun.HeadBranch, RunID: envelope.WorkflowRun.ID, Conclusion: envelope.WorkflowRun.Conclusion, DurationSec: duration, BilledMinutes: (duration + 59) / 60, Attempt: envelope.WorkflowRun.Attempt, HeadSHA: envelope.WorkflowRun.HeadSHA}, 0)
+					} else {
+						_, enqueueErr = s.cfg.Queue.Enqueue(ctx, queue.JobSavingsRecompute, envelope.Installation.ID, map[string]int64{"repo_id": envelope.Repository.ID, "run_id": envelope.WorkflowRun.ID}, 0)
+					}
+				}
+				if eventType == "pull_request" && envelope.Action == "closed" && envelope.PullRequest.Merged {
+					_, enqueueErr = s.cfg.Queue.Enqueue(ctx, queue.JobSavingsRecompute, envelope.Installation.ID, map[string]any{"repo_id": envelope.Repository.ID, "pr_number": envelope.PullRequest.Number, "merged_at": envelope.PullRequest.MergedAt}, 0)
+				}
+			}
+		}
+	}
+	if enqueueErr != nil {
+		teamError(w, enqueueErr)
+		return
+	}
+	if s.cfg.Queue != nil && eventType == "pull_request" && (envelope.Action == "opened" || envelope.Action == "synchronize") {
+		if envelope.PullRequest.Number <= 0 || envelope.PullRequest.Head.SHA == "" || envelope.PullRequest.Base.Ref == "" || ghapp.IsTrimCIBotBranch(envelope.PullRequest.Head.Ref) {
+			writeJSON(w, 200, map[string]string{"status": "ignored"})
+			return
+		}
+
+		workspace, e := s.teams.WorkspaceForRepo(ctx, envelope.Repository.ID)
+		if e != nil {
+			teamError(w, e)
+			return
+		}
+		if workspace == "" {
+			writeJSON(w, 200, map[string]string{"status": "unconnected"})
+			return
+		}
+		repo, e := s.activeStore().GetRepository(ctx, envelope.Repository.ID)
+		if e != nil || !repo.IsEnabled || repo.InstallationID != envelope.Installation.ID {
+			writeJSON(w, 200, map[string]string{"status": "unconnected"})
+			return
+		}
+		if repo.Config.Mode == domain.ModeReadOnly || !repo.Config.EnablePRCostGuardrail {
+			writeJSON(w, 200, map[string]string{"status": "ignored"})
+			return
+		}
+		if _, e = s.cfg.Queue.Enqueue(ctx, queue.JobPRCostCheck, envelope.Installation.ID, map[string]any{"workspace_id": workspace, "repo_id": envelope.Repository.ID, "pr_number": envelope.PullRequest.Number, "base_ref": envelope.PullRequest.Base.Ref, "head_ref": envelope.PullRequest.Head.SHA}, 0); e != nil {
+			enqueueErr = e
+			teamError(w, e)
+			return
+		}
+
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]string{
@@ -539,55 +450,53 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
 	if err != nil {
-		writeAppError(w, apperr.New(apperr.CodeInvalidInput, "web.handleStripeWebhook", "failed reading body"))
+		teamError(w, teams.ErrInvalid)
 		return
 	}
-	if vErr := VerifyStripeSignature(s.cfg.StripeWebhookSecret, r.Header.Get("Stripe-Signature"), rawBody, time.Now().UTC()); vErr != nil {
-		writeAppError(w, vErr)
+	if err = VerifyStripeSignature(s.cfg.StripeWebhookSecret, r.Header.Get("Stripe-Signature"), raw, time.Now().UTC()); err != nil {
+		writeAppError(w, err)
 		return
 	}
-
 	var event struct {
 		Type string `json:"type"`
 		Data struct {
 			Object struct {
-				Customer string `json:"customer"`
-				Metadata struct {
-					GitHubOrgLogin string `json:"github_org_login"`
-					PlanTier       string `json:"plan_tier"`
+				ID            string `json:"id"`
+				Mode          string `json:"mode"`
+				PaymentStatus string `json:"payment_status"`
+				Metadata      struct {
+					Workspace string `json:"workspace_id"`
+					Credits   string `json:"credits"`
+					Signature string `json:"signature"`
 				} `json:"metadata"`
 			} `json:"object"`
 		} `json:"data"`
 	}
-	if jErr := json.Unmarshal(rawBody, &event); jErr != nil {
-		writeAppError(w, apperr.Wrap(apperr.CodeInvalidInput, "web.handleStripeWebhook", "invalid stripe JSON", jErr))
+	if json.Unmarshal(raw, &event) != nil {
+		teamError(w, teams.ErrInvalid)
 		return
 	}
-
-	if s.cfg.Store != nil {
-		switch event.Type {
-		case "checkout.session.completed", "customer.subscription.updated":
-			tier := domain.PlanTier(event.Data.Object.Metadata.PlanTier)
-			if !tier.IsValid() {
-				tier = domain.PlanPro
-			}
-			login := event.Data.Object.Metadata.GitHubOrgLogin
-			if uErr := s.cfg.Store.UpdateOrganizationPlan(r.Context(), event.Data.Object.Customer, login, tier); uErr != nil && login != "" {
-				_ = s.cfg.Store.UpsertOrganization(r.Context(), domain.Organization{
-					Login:            login,
-					GitHubOrgID:      stripeOrgID(login),
-					Plan:             tier,
-					StripeCustomerID: event.Data.Object.Customer,
-					DefaultObjective: domain.ObjectiveCostFirst,
-				})
-			}
-		case "customer.subscription.deleted":
-			_ = s.cfg.Store.UpdateOrganizationPlan(r.Context(), event.Data.Object.Customer, event.Data.Object.Metadata.GitHubOrgLogin, domain.PlanFree)
-		}
+	if event.Type != "checkout.session.completed" && event.Type != "checkout.session.async_payment_succeeded" {
+		writeJSON(w, 200, map[string]string{"status": "ignored"})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "processed"})
+	o := event.Data.Object
+	if o.PaymentStatus != "paid" {
+		writeJSON(w, 200, map[string]string{"status": "unpaid"})
+		return
+	}
+	n, e := strconv.ParseInt(o.Metadata.Credits, 10, 64)
+	if e != nil || n <= 0 || o.ID == "" || o.Mode != "payment" || o.PaymentStatus != "paid" || !hmac.Equal([]byte(o.Metadata.Signature), []byte(s.creditMetadata(o.Metadata.Workspace, n))) {
+		teamError(w, teams.ErrInvalid)
+		return
+	}
+	if e = s.teams.Grant(r.Context(), o.Metadata.Workspace, n, "stripe:"+o.ID); e != nil {
+		teamError(w, e)
+		return
+	}
+	writeJSON(w, 200, map[string]string{"status": "processed"})
 }
 
 func stripeOrgID(login string) int64 {

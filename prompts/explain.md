@@ -1,0 +1,1 @@
+Explain the proposed diff in three short Markdown bullets. Use **Impact** for the change and evidence, **Merge risk** for the most relevant failure mode, and **Verify** for one specific test and its expected result. If the diff is missing, say so and describe only the finding.

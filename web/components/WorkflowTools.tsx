@@ -5,7 +5,11 @@ import { ChevronDown, FileCode2 } from "lucide-react";
 import { money, money3 } from "@/lib/format";
 import type { Projection, Scenario } from "@/lib/types";
 
-export const exampleScenario: Scenario = { monthly_runs: 500, minutes_per_job: 4, public: false };
+export const defaultScenario: Scenario = {
+  monthly_runs: 500,
+  minutes_per_job: 4,
+  public: false,
+};
 
 export function ScenarioFields({
   value,
@@ -24,7 +28,9 @@ export function ScenarioFields({
         <select
           className="input"
           value={value.public ? "public" : "private"}
-          onChange={(e) => onChange({ ...value, public: e.target.value === "public" })}
+          onChange={(e) =>
+            onChange({ ...value, public: e.target.value === "public" })
+          }
         >
           <option value="private">Private</option>
           <option value="public">Public</option>
@@ -39,7 +45,9 @@ export function ScenarioFields({
           max={1000000}
           required
           value={value.monthly_runs || ""}
-          onChange={(e) => onChange({ ...value, monthly_runs: Number(e.target.value) })}
+          onChange={(e) =>
+            onChange({ ...value, monthly_runs: Number(e.target.value) })
+          }
         />
       </label>
       <label>
@@ -51,7 +59,9 @@ export function ScenarioFields({
           max={1440}
           required
           value={value.minutes_per_job || ""}
-          onChange={(e) => onChange({ ...value, minutes_per_job: Number(e.target.value) })}
+          onChange={(e) =>
+            onChange({ ...value, minutes_per_job: Number(e.target.value) })
+          }
         />
       </label>
     </fieldset>
@@ -70,7 +80,11 @@ export function ProjectionDetails({
     <details className="projection">
       <summary>
         <span>{label}</span>
-        <strong>{projection.partial ? "Partial estimate" : money(projection.monthly_usd) + "/mo"}</strong>
+        <strong>
+          {projection.partial
+            ? "Partial estimate"
+            : money(projection.monthly_usd) + "/mo"}
+        </strong>
         <ChevronDown size={15} />
       </summary>
       {jobs.map((j) => (
@@ -79,15 +93,16 @@ export function ProjectionDetails({
             <b>{j.job}</b>
             <span>
               {j.runner}
-              {!j.excluded && ` · ${money3(j.rate)}/min × ${j.copies} job${j.copies === 1 ? "" : "s"}`}
+              {!j.excluded &&
+                ` · ${money3(j.rate)}/min × ${j.copies} job${j.copies === 1 ? "" : "s"}`}
             </span>
           </div>
           <strong>{j.excluded || money(j.monthly_usd) + "/mo"}</strong>
         </div>
       ))}
       <p>
-        Every priced job runs once per matrix combination, at the duration and frequency above. Excludes plan
-        allowances, discounts and storage.{" "}
+        Every priced job runs once per matrix combination, at the duration and
+        frequency above. Excludes plan allowances, discounts and storage.{" "}
         <a
           href="https://docs.github.com/en/billing/reference/actions-runner-pricing"
           target="_blank"
@@ -102,13 +117,15 @@ export function ProjectionDetails({
 
 // Token coloring stays separate from the native input so editing, selection and undo remain native.
 function yamlLine(line: string) {
-  if (line.trimStart().startsWith("#")) return <span className="yaml-comment">{line}</span>;
+  if (line.trimStart().startsWith("#"))
+    return <span className="yaml-comment">{line}</span>;
   const parts = line.match(/^(\s*(?:-\s*)?)([\w.-]+)(:)(.*)$/);
   if (!parts) return line;
   return (
     <>
       {parts[1]}
-      <span className="yaml-key">{parts[2]}</span>:<span className="yaml-value">{parts[4]}</span>
+      <span className="yaml-key">{parts[2]}</span>:
+      <span className="yaml-value">{parts[4]}</span>
     </>
   );
 }

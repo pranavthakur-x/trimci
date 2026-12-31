@@ -13,7 +13,6 @@ import {
   X,
 } from "lucide-react";
 import { Brand, GitHubMark } from "./Brand";
-import { ProductStage } from "./ProductStage";
 import { useWorkspace } from "./WorkspaceProvider";
 
 const steps = [
@@ -26,10 +25,10 @@ const steps = [
   },
   {
     title: "Review the change",
-    copy: "Inspect a small YAML diff. Check the cost of a proposed change against your current workflow before you merge.",
+    copy: "Inspect proposed diffs against repository evidence, test fixes in the editor, and ask the finding assistant for safer revisions.",
     icon: GitCompareArrows,
-    link: "Compare workflows",
-    href: "/compare",
+    link: "Try workflow review",
+    href: "/audit",
   },
   {
     title: "Measure the result",
@@ -40,37 +39,10 @@ const steps = [
   },
 ];
 
-const plans = [
-  {
-    name: "Free",
-    price: 0,
-    limits: "1 private repository",
-    detail: "Review YAML, compare changes and try the workspace with sample data.",
-    href: "/audit",
-    cta: "Try a review",
-  },
-  {
-    name: "Pro",
-    price: 99,
-    limits: "Up to 15 private repositories",
-    detail: "Track opportunities, draft pull requests and post-merge results across your team’s repos.",
-    href: "/settings#billing",
-    cta: "View Pro in settings",
-  },
-  {
-    name: "Team",
-    price: 299,
-    limits: "Unlimited private repositories",
-    detail: "Bring all your private repositories into the same workflow for reviews and cost tracking.",
-    href: "/settings#billing",
-    cta: "View Team in settings",
-  },
-];
-
 const questions = [
   [
     "Do I need to connect GitHub?",
-    "You can paste a workflow or open an example without an account. To track private repositories and follow changes after merge, install the GitHub App on the repositories you choose.",
+    "Sign in with GitHub and create or join an organization. Organization admins can choose which repositories to connect.",
   ],
   [
     "How are savings calculated?",
@@ -93,7 +65,6 @@ const questions = [
 export function LandingPage() {
   const { session } = useWorkspace();
   const [menu, setMenu] = useState(false);
-  const signIn = session.oauth_required && !session.signed_in;
   return (
     <div className="landing">
       <section className="alpine">
@@ -107,7 +78,7 @@ export function LandingPage() {
             aria-label="Primary"
           >
             <a href="#how">How it works</a>
-            <Link href="/compare">Compare workflows</Link>
+            <Link href="/audit">Workflow review</Link>
             <a href="#pricing">Pricing</a>
             <a href="#faq">FAQ</a>
           </nav>
@@ -118,15 +89,10 @@ export function LandingPage() {
                 <ArrowUpRight size={16} />
               </Link>
             ) : (
-              <>
-                <Link className="site-btn cloud small" href="/login" style={{ marginRight: 8 }}>
-                  Sign in
-                </Link>
-                <Link className="site-btn ink small" href="/register">
-                  Get started
-                  <ArrowUpRight size={16} />
-                </Link>
-              </>
+              <Link className="site-btn ink small" href="/login">
+                Sign in
+                <ArrowUpRight size={16} />
+              </Link>
             )}
             <button
               className="nav-toggle"
@@ -144,20 +110,23 @@ export function LandingPage() {
             Faster CI. <span>Lower bills.</span>
           </h1>
           <p>
-            TrimCI finds wasted GitHub Actions minutes and shows you the exact workflow changes to cut costs.
+            TrimCI finds wasted GitHub Actions minutes and shows you the exact
+            workflow changes to cut costs.
           </p>
           <div className="hero-links">
             <Link className="site-btn sun" href="/audit">
               Review a workflow <ArrowRight size={18} />
             </Link>
-            <Link className="site-btn cloud" href={session.signed_in ? "/app?select_repos=1" : "/register"}>
+            <Link
+              className="site-btn cloud"
+              href={session.signed_in ? "/app?select_repos=1" : "/login"}
+            >
               <GitHubMark size={18} /> Connect GitHub
             </Link>
           </div>
         </div>
       </section>
       <main>
-        <ProductStage />
         <section className="story site-section" id="how">
           <h2>How it works</h2>
           <div className="step-list">
@@ -181,27 +150,24 @@ export function LandingPage() {
           <div className="site-section">
             <h2>Pricing</h2>
             <p className="site-deck">
-              Start free. Pick a plan by the number of private repositories you track.
+              Pay for the work you run with shared organization credits.
             </p>
             <div className="plan-list">
-              {plans.map((plan) => (
-                <div key={plan.name}>
-                  <h3>{plan.name}</h3>
-                  <div className="plan-price">
-                    ${plan.price}
-                    <small> / month</small>
-                  </div>
-                  <strong>{plan.limits}</strong>
-                  <p>{plan.detail}</p>
-                  <Link
-                    href={signIn && plan.price ? "/login" : plan.href}
-                    prefetch={false}
-                    className={plan.price === 99 ? "site-btn ink" : "site-btn cloud"}
-                  >
-                    {signIn && plan.price ? "Sign in with GitHub" : plan.cta} <ArrowRight size={16} />
-                  </Link>
+              <div className="plan-credit-card">
+                <div className="plan-credit-copy">
+                  <h3>Organization credits</h3>
+                  <p>
+                    Workflow reviews and finding assistant replies use one
+                    credit each. An initial repository scan uses one credit per
+                    repository. Eligible pull request guardrail checks for
+                    changed workflow files use one credit each. Organization
+                    settings and observations are free.
+                  </p>
                 </div>
-              ))}
+                <Link href="/settings#billing" className="site-btn ink">
+                  View credits <ArrowRight size={16} />
+                </Link>
+              </div>
             </div>
           </div>
         </section>

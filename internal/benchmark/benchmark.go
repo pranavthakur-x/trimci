@@ -147,33 +147,31 @@ func EvaluateBenchmarkRun(ctx context.Context, in EvaluationInput) (out Evaluati
 
 	// 3. Empirical Cost & Runtime Verification (No Proof, No Bother!)
 	oldRate := in.BaselineRatePerMinUSD
-	if oldRate <= 0 {
-		oldRate = 0.006
-	}
 	newRate := in.NewRatePerMinUSD
-	if newRate <= 0 {
-		newRate = oldRate
-	}
 	monthlyRuns := in.MonthlyRunsEstimate
-	if monthlyRuns <= 0 {
-		monthlyRuns = 100
+	if bm.BaselineP50Sec <= 0 || bm.MeasuredSec <= 0 || bm.BaselineBilledMins <= 0 || bm.MeasuredBilledMins <= 0 {
+		pr.BenchmarkStatus = domain.BenchBenchmarking
+		return EvaluationOutcome{UpdatedPR: pr, Action: ActionWait, Reason: "A matching baseline and measured job are required."}, nil
 	}
-
+	if pr.RuleID.RequiresTwoPassCacheBenchmark() && !bm.CacheVerified {
+		pr.BenchmarkStatus = domain.BenchBenchmarking
+		return EvaluationOutcome{UpdatedPR: pr, Action: ActionWait, Reason: "Warm cache hit evidence is unavailable; keeping the draft open."}, nil
+	}
 	oldCostPerRun := float64(bm.BaselineBilledMins) * oldRate
 	newCostPerRun := float64(bm.MeasuredBilledMins) * newRate
 
 	switch pr.RuleID {
 	case domain.RuleConcurrencyCancel, domain.RuleDuplicatePushPRTrigger, domain.RuleMissingPathFilters,
 		domain.RuleMissingJobTimeout, domain.RuleArtifactRetentionBloat:
-		// Trigger/timeout/retention rules preserve single-run execution cleanly; green CI verifies 100% behavioral safety.
-		pr.BenchmarkStatus = domain.BenchVerified
-		pr.VerifiedMonthlyUSD = in.Finding.EstMonthlySavingsUSD
-		if bm.BaselineP50Sec > 0 && bm.MeasuredSec > 0 && bm.MeasuredSec < bm.BaselineP50Sec {
-			pr.VerifiedDeltaPct = roundPct((float64(bm.BaselineP50Sec-bm.MeasuredSec) / float64(bm.BaselineP50Sec)) * 100.0)
-		}
+		pr.BenchmarkStatus = domain.BenchBenchmarking
+		return EvaluationOutcome{UpdatedPR: pr, Action: ActionWait, Reason: "A green run alone does not verify savings for this change."}, nil
 
 	case domain.RuleMacOSWindowsOverkill, domain.RuleARM64RunnerArbitrage, domain.RuleOversizedRunnerRightsize:
 		// Runner swap / right-size rules must save >= 15% net cost per run even if smaller runner ran slightly longer!
+		if oldRate <= 0 || newRate <= 0 {
+			pr.BenchmarkStatus = domain.BenchBenchmarking
+			return EvaluationOutcome{UpdatedPR: pr, Action: ActionWait, Reason: "Known runner rates are required to compare a runner change."}, nil
+		}
 		if oldCostPerRun > 0 && newCostPerRun >= oldCostPerRun*0.85 {
 			if tErr := TransitionPRState(&pr, domain.PRStateClosedRegressed); tErr != nil {
 				return EvaluationOutcome{}, tErr
@@ -183,7 +181,9 @@ func EvaluateBenchmarkRun(ctx context.Context, in EvaluationInput) (out Evaluati
 			return EvaluationOutcome{UpdatedPR: pr, Action: ActionAutoCloseAndSuppress, Reason: pr.FailureReason}, nil
 		}
 		pr.BenchmarkStatus = domain.BenchVerified
-		pr.VerifiedMonthlyUSD = math.Round((oldCostPerRun-newCostPerRun)*monthlyRuns*100) / 100
+		if monthlyRuns > 0 {
+			pr.VerifiedMonthlyUSD = math.Round((oldCostPerRun-newCostPerRun)*monthlyRuns*100) / 100
+		}
 		if oldCostPerRun > 0 {
 			pr.VerifiedDeltaPct = roundPct(((oldCostPerRun - newCostPerRun) / oldCostPerRun) * 100.0)
 		}
@@ -216,10 +216,8 @@ func EvaluateBenchmarkRun(ctx context.Context, in EvaluationInput) (out Evaluati
 
 		pr.BenchmarkStatus = domain.BenchVerified
 		pr.VerifiedDeltaPct = roundPct(wallPct)
-		if oldCostPerRun > newCostPerRun {
+		if oldRate > 0 && newRate > 0 && monthlyRuns > 0 && oldCostPerRun > newCostPerRun {
 			pr.VerifiedMonthlyUSD = math.Round((oldCostPerRun-newCostPerRun)*monthlyRuns*100) / 100
-		} else {
-			pr.VerifiedMonthlyUSD = in.Finding.EstMonthlySavingsUSD
 		}
 	}
 
@@ -332,7 +330,7 @@ func (ct *ConfidenceTracker) RenderConfidenceBadge(ruleID domain.RuleID, stack s
 		st = ct.byRule[ruleID]
 	}
 	if st == nil || st.ciRuns < 5 {
-		return "Confidence: **High** *(Deterministic AST + Live CI Verified)*"
+		return "Confidence: insufficient benchmark history"
 	}
 
 	passPct := (float64(st.ciPasses) / float64(st.ciRuns)) * 100.0
@@ -415,8 +413,10 @@ func RenderPRBody(repoFullName string, finding domain.Finding, pr domain.Optimiz
 		if bm.CacheVerified {
 			b.WriteString("| **Warm Cache Hit (Logs)** | ❌ Miss | ✅ Verified Hit | **Fixed** |\n")
 		}
-		fmt.Fprintf(&b, "| **Projected Monthly Impact** | — | — | **-$%.2f/mo (-$%.0f/yr)** |\n\n",
-			savingsUSD, savingsUSD*12.0)
+		if pr.VerifiedMonthlyUSD > 0 {
+			fmt.Fprintf(&b, "| **Projected Monthly Impact** | — | — | **-$%.2f/mo** |\n", pr.VerifiedMonthlyUSD)
+		}
+		b.WriteString("\n")
 	} else {
 		b.WriteString("### 🧪 Live Draft Benchmark Status\n")
 		fmt.Fprintf(&b, "> ⏳ Currently in **`%s`** mode — reviewers are not notified until live CI confirms green speedup.\n\n", pr.BenchmarkStatus)

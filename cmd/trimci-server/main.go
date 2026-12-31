@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/trimci/trimci/internal/analyzer"
+	"github.com/trimci/trimci/internal/apperr"
 	"github.com/trimci/trimci/internal/assist"
 	"github.com/trimci/trimci/internal/benchmark"
 	"github.com/trimci/trimci/internal/domain"
@@ -24,6 +26,7 @@ import (
 	"github.com/trimci/trimci/internal/queue"
 	"github.com/trimci/trimci/internal/ratelimit"
 	"github.com/trimci/trimci/internal/store"
+	"github.com/trimci/trimci/internal/teams"
 	"github.com/trimci/trimci/internal/web"
 )
 
@@ -81,28 +84,70 @@ func main() {
 	orch := ghapp.NewOrchestrator(st, gw, ae, pe, ct)
 	orch.SetReviewer(assist.Client{APIKey: os.Getenv("OPENAI_API_KEY"), BaseURL: os.Getenv("OPENAI_BASE_URL"), Model: os.Getenv("OPENAI_MODEL")})
 
+	teamService := teams.New(st)
 	// Register durable async queue worker handlers
 	wp := queue.NewWorkerPool(jq, 250*time.Millisecond)
-	wp.Register(queue.JobRepoBackfillAndAudit, func(ctx context.Context, job *queue.Job) error {
+	wp.Register(queue.JobRepoBackfillAndAudit, func(ctx context.Context, job *queue.Job) (retErr error) {
 		var p web.BackfillJobPayload
 		if err := json.Unmarshal(job.Payload, &p); err != nil {
 			return err
 		}
-		if inst, iErr := st.GetInstallation(ctx, p.InstallationID); iErr == nil && inst.SuspendedAt != nil {
+		if p.WorkspaceID == "" || p.RepoID <= 0 || p.ChargeKey == "" || p.InstallationID != job.InstallationID {
 			return nil
 		}
-		result, err := orch.SyncAndAuditRepository(ctx, p.InstallationID, p.Owner, p.Repo, false)
-		if err != nil {
-			return err
+		claimed, claimErr := teamService.HasScanClaim(ctx, p.WorkspaceID, p.RepoID, p.ChargeKey)
+		if claimErr != nil {
+			return claimErr
 		}
-		return orch.RecomputeRealizedSavings(ctx, result.Repo.ID)
+		if !claimed {
+			return teamService.ClearOrphanScanStatus(ctx, p.WorkspaceID, p.RepoID)
+		}
+		refund := func() {
+			c := context.WithoutCancel(ctx)
+			if repo, e := st.GetRepository(c, p.RepoID); e == nil && repo.BackfillStatus == "scanning" {
+				repo.BackfillStatus = "failed"
+				_ = st.UpsertRepository(c, repo)
+			}
+			_ = teamService.FinishScan(c, p.WorkspaceID, p.RepoID, p.ChargeKey, true)
+		}
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				retErr = apperr.New(apperr.CodeInternal, "scan.worker", "scan worker failed")
+			}
+			if retErr != nil && (job.Attempt >= job.MaxAttempts || !apperr.CodeOf(retErr).IsRetryable()) {
+				refund()
+			}
+		}()
+		workspace, e := teamService.WorkspaceForRepo(ctx, p.RepoID)
+		if e != nil {
+			return e
+		}
+		repo, e := st.GetRepository(ctx, p.RepoID)
+		inst, ie := st.GetInstallation(ctx, p.InstallationID)
+		if e == nil && repo.BackfillStatus == "completed" {
+			return teamService.FinishScan(ctx, p.WorkspaceID, p.RepoID, p.ChargeKey, false)
+		}
+		if workspace != p.WorkspaceID || e != nil || !repo.IsEnabled || repo.BackfillStatus != "scanning" || repo.InstallationID != p.InstallationID || !strings.EqualFold(repo.FullName, p.Owner+"/"+p.Repo) || ie != nil || inst.SuspendedAt != nil {
+			refund()
+			return nil
+		}
+		scanOrch := ghapp.NewOrchestrator(st, ghapp.WithRepositoryIdentity(gw, p.RepoID), ae, pe, ct)
+		_, err := scanOrch.SyncAndAuditRepository(ctx, p.InstallationID, p.Owner, p.Repo, true)
+		if err != nil && (job.Attempt >= job.MaxAttempts || !apperr.CodeOf(err).IsRetryable()) {
+			refund()
+		}
+		if err == nil {
+			_ = teamService.FinishScan(context.WithoutCancel(ctx), p.WorkspaceID, p.RepoID, p.ChargeKey, false)
+		}
+		return err
+
 	})
 	wp.Register(queue.JobBenchmarkEval, func(ctx context.Context, job *queue.Job) error {
 		var p web.BenchmarkJobPayload
 		if err := json.Unmarshal(job.Payload, &p); err != nil {
 			return err
 		}
-		_, err := orch.HandleBenchmarkRunCompleted(ctx, p.RepoID, p.BranchName, p.RunID, p.Conclusion, p.DurationSec, p.BilledMinutes, false, "", nil)
+		_, err := orch.HandleBenchmarkDelivery(ctx, p.RepoID, p.BranchName, p.RunID, p.Attempt, p.HeadSHA)
 		return err
 	})
 	wp.Register(queue.JobCheckboxAction, func(ctx context.Context, job *queue.Job) error {
@@ -153,17 +198,64 @@ func main() {
 		}
 		return orch.RecomputeRealizedSavings(ctx, p.RepoID)
 	})
-	wp.Register(queue.JobPRCostCheck, func(ctx context.Context, job *queue.Job) error {
+	wp.Register(queue.JobPRCostCheck, func(ctx context.Context, job *queue.Job) (retErr error) {
 		var p struct {
-			RepoID   int64  `json:"repo_id"`
-			PRNumber int    `json:"pr_number"`
-			BaseRef  string `json:"base_ref"`
-			HeadRef  string `json:"head_ref"`
+			WorkspaceID string `json:"workspace_id"`
+			RepoID      int64  `json:"repo_id"`
+			PRNumber    int    `json:"pr_number"`
+			BaseRef     string `json:"base_ref"`
+			HeadRef     string `json:"head_ref"`
 		}
-		if err := json.Unmarshal(job.Payload, &p); err != nil {
-			return err
+		if e := json.Unmarshal(job.Payload, &p); e != nil {
+			return e
 		}
-		return orch.HandleWorkflowCostCheck(ctx, p.RepoID, p.PRNumber, p.BaseRef, p.HeadRef)
+		if p.WorkspaceID == "" || p.RepoID <= 0 || p.PRNumber <= 0 || p.HeadRef == "" {
+			return nil
+		}
+		owner, e := teamService.WorkspaceForRepo(ctx, p.RepoID)
+		if e != nil {
+			return e
+		}
+		repo, e := st.GetRepository(ctx, p.RepoID)
+		if e != nil || owner != p.WorkspaceID || !repo.IsEnabled || repo.InstallationID != job.InstallationID {
+			return nil
+		}
+		inst, e := st.GetInstallation(ctx, job.InstallationID)
+		if e != nil || inst.SuspendedAt != nil {
+			return nil
+		}
+		key := fmt.Sprintf("pr:%d:%d:%s", p.RepoID, p.PRNumber, p.HeadRef)
+		reserved := false
+		skip := errors.New("PR already processed")
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				retErr = apperr.New(apperr.CodeInternal, "guardrail.worker", "guardrail worker failed")
+			}
+			if reserved && retErr != nil && (job.Attempt >= job.MaxAttempts || !apperr.CodeOf(retErr).IsRetryable()) {
+				_ = teamService.FinishPR(context.WithoutCancel(ctx), p.WorkspaceID, key, job.ID, true)
+			}
+		}()
+
+		produced, e := orch.HandleWorkflowCostCheckResult(ctx, p.RepoID, p.PRNumber, p.BaseRef, p.HeadRef, func() error {
+			ok, err := teamService.ReservePR(ctx, p.WorkspaceID, key, job.ID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return skip
+			}
+			reserved = true
+			return nil
+		})
+		if errors.Is(e, teams.ErrInsufficientCredits) || errors.Is(e, skip) {
+			return nil
+		}
+		if reserved && (e == nil || job.Attempt >= job.MaxAttempts || !apperr.CodeOf(e).IsRetryable()) {
+			if finishErr := teamService.FinishPR(context.WithoutCancel(ctx), p.WorkspaceID, key, job.ID, e != nil || !produced); finishErr != nil {
+				return finishErr
+			}
+		}
+		return e
 	})
 
 	appCfgPath := strings.TrimSpace(os.Getenv("TRIMCI_APP_CONFIG_PATH"))
@@ -172,36 +264,33 @@ func main() {
 	}
 
 	webSrv, wErr := web.NewServer(web.ServerConfig{
-		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
-		StripeWebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
-		GitHubClientID:      os.Getenv("GITHUB_CLIENT_ID"),
-		GitHubClientSecret:  os.Getenv("GITHUB_CLIENT_SECRET"),
-		GitHubAppSlug:       os.Getenv("GITHUB_APP_SLUG"),
-		AppConfigPath:       appCfgPath,
-		SessionSecret:       os.Getenv("SESSION_SECRET"),
-		StripeSecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
-		StripePricePro:      os.Getenv("STRIPE_PRICE_PRO"),
-		StripePriceTeam:     os.Getenv("STRIPE_PRICE_TEAM"),
-		PublicBaseURL:       os.Getenv("PUBLIC_BASE_URL"),
-		OpenAIAPIKey:        os.Getenv("OPENAI_API_KEY"),
-		OpenAIBaseURL:       os.Getenv("OPENAI_BASE_URL"),
-		OpenAIModel:         os.Getenv("OPENAI_MODEL"),
-		Store:               st,
-		Queue:               jq,
-		Analyzer:            ae,
-		Patcher:             pe,
-		GitHub:              gw,
+		GitHubWebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		StripeWebhookSecret:   os.Getenv("STRIPE_WEBHOOK_SECRET"),
+		GitHubClientID:        os.Getenv("GITHUB_CLIENT_ID"),
+		GitHubClientSecret:    os.Getenv("GITHUB_CLIENT_SECRET"),
+		GitHubAppSlug:         os.Getenv("GITHUB_APP_SLUG"),
+		AppConfigPath:         appCfgPath,
+		SessionSecret:         os.Getenv("SESSION_SECRET"),
+		StripeSecretKey:       os.Getenv("STRIPE_SECRET_KEY"),
+		StripePriceCredits:    os.Getenv("STRIPE_PRICE_CREDITS"),
+		PublicBaseURL:         os.Getenv("PUBLIC_BASE_URL"),
+		OpenAIAPIKey:          os.Getenv("OPENAI_API_KEY"),
+		OpenAIBaseURL:         os.Getenv("OPENAI_BASE_URL"),
+		OpenAIModel:           os.Getenv("OPENAI_MODEL"),
+		OpenAIReasoningEffort: os.Getenv("OPENAI_REASONING_EFFORT"),
+		OnAIConfigChange:      orch.SetReviewer,
+		Teams:                 teamService,
+		Store:                 st,
+		Queue:                 jq,
+		Analyzer:              ae,
+		Patcher:               pe,
+		GitHub:                gw,
 	})
 	if wErr != nil {
 		bootSpan.End(&wErr)
 		os.Exit(1)
 	}
-	if dbURL == "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("TRIMCI_EMPTY_START")), "true") {
-		_ = webSrv.SeedDemoWorkspace(bootCtx)
-	}
-	if dbURL == "" {
-		webSrv.RestoreSelectedRepositories(bootCtx)
-	}
+	orch.SetReviewer(webSrv.AssistClient())
 
 	httpServer := &http.Server{
 		Addr:              ":" + port,
@@ -226,38 +315,8 @@ func main() {
 				return
 			case now := <-ticker.C:
 				_, _ = janitor.RunMaintenanceSweep(rootCtx, st, jq, now.UTC())
-			}
-		}
-	}()
-
-	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-rootCtx.Done():
-				return
-			case <-ticker.C:
-				repos, err := st.ListRepositories(rootCtx)
-				if err != nil {
-					continue
-				}
-				for _, repo := range repos {
-					if !repo.IsEnabled || repo.InstallationID == 0 {
-						continue
-					}
-					if inst, iErr := st.GetInstallation(rootCtx, repo.InstallationID); iErr == nil && inst.SuspendedAt != nil {
-						continue
-					}
-					parts := strings.SplitN(repo.FullName, "/", 2)
-					if len(parts) != 2 {
-						continue
-					}
-					_, _ = jq.Enqueue(rootCtx, queue.JobRepoBackfillAndAudit, repo.InstallationID, web.BackfillJobPayload{
-						InstallationID: repo.InstallationID,
-						Owner:          parts[0],
-						Repo:           parts[1],
-					}, 0)
+				if _, err := teamService.ReconcileOrphanScans(rootCtx, now.UTC().Add(-15*time.Minute)); err != nil {
+					logger.Error("scan reconciliation failed", slog.Any("error", err))
 				}
 			}
 		}

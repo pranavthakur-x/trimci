@@ -1,496 +1,555 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowRight,
   ArrowUpRight,
   Check,
   FolderGit2,
-  GitBranch,
-  Globe,
   Loader2,
-  Lock,
   RefreshCw,
   Search,
   X,
 } from "lucide-react";
-import { GitHubMark } from "./Brand";
-import { useWorkspace } from "./WorkspaceProvider";
 import { api } from "@/lib/api";
-import { repoHref } from "@/lib/format";
-import { startGitHubConnect } from "@/lib/github-connect";
-import type { Dashboard, GitHubReposResponse, GitHubSelectableRepo } from "@/lib/types";
+import type {
+  Dashboard,
+  GitHubReposResponse,
+  GitHubSelectableRepo,
+} from "@/lib/types";
+import { useWorkspace } from "./WorkspaceProvider";
 
-export type RepoSelectorProps = {
+type RepoSelectorProps = {
   variant?: "inline" | "modal";
   headingId?: string;
   onClose?: () => void;
   onSaved?: () => void;
 };
+const needsScan = (repo: GitHubSelectableRepo) =>
+  repo.backfill_status !== "completed" && repo.backfill_status !== "scanning";
 
-export function RepoSelector({ variant = "inline", headingId, onClose, onSaved }: RepoSelectorProps) {
-  const router = useRouter();
-  const { session, setDashboard, showToast } = useWorkspace();
-
-  const [loadingRepos, setLoadingRepos] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-  const [error, setError] = useState("");
+export function RepoSelector({
+  variant = "inline",
+  headingId,
+  onClose,
+  onSaved,
+}: RepoSelectorProps) {
+  const { session, setDashboard, showToast, refreshSession } = useWorkspace();
   const [repos, setRepos] = useState<GitHubSelectableRepo[]>([]);
-  const [installUrl, setInstallUrl] = useState("/auth/github/install");
-  const [checkedKeys, setCheckedKeys] = useState<Record<string, boolean>>({});
-  const [hadInitialActive, setHadInitialActive] = useState(false);
-
+  const [checked, setChecked] = useState<Record<string, boolean>>({});
+  const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">(
+    "idle",
+  );
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [configError, setConfigError] = useState("");
   const [query, setQuery] = useState("");
   const [ownerFilter, setOwnerFilter] = useState("all");
-
-  // Fallback public repo quick-scan (when not connected or checking an external public OSS repo)
-  const [showPublicScan, setShowPublicScan] = useState(false);
-  const [publicSlug, setPublicSlug] = useState("");
-  const [scanningPublic, setScanningPublic] = useState(false);
-
-  const isGitHubConnected = Boolean(session.oauth_required && session.signed_in);
-
-  const loadRepositories = useCallback(async () => {
-    if (!isGitHubConnected) return;
-    setLoadingRepos(true);
-    setError("");
-    try {
-      const res = await api<GitHubReposResponse>("/api/v1/github/repositories");
-      const list = res.repositories || [];
-      setRepos(list);
-      if (res.install_url) setInstallUrl(res.install_url);
-
-      const anyActive = list.some((r) => r.checked);
-      setHadInitialActive(anyActive);
-
-      const nextChecked: Record<string, boolean> = {};
-      if (anyActive) {
-        for (const r of list) {
-          if (r.checked) nextChecked[r.full_name.toLowerCase()] = true;
-        }
-      } else if (list.length > 0 && list.length <= 3) {
-        // User specifically granted 1–3 repositories on GitHub — pre-check them for 1-click start!
-        for (const r of list) {
-          nextChecked[r.full_name.toLowerCase()] = true;
-        }
-      }
-      setCheckedKeys(nextChecked);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load your GitHub repositories.");
-    } finally {
-      setLoadingRepos(false);
-    }
-  }, [isGitHubConnected]);
+  const [local, setLocal] = useState(false);
+  const [discoveredSlug, setDiscoveredSlug] = useState("");
+  const request = useRef<AbortController | null>(null);
+  const saveRequest = useRef<AbortController | null>(null);
+  const appConfigured = session.github_app_configured === true;
+  // Older servers only expose app configuration; do not guess that an unconfigured app can list repositories.
+  const canList =
+    session.signed_in &&
+    (session.github_app_login ?? session.github_app_configured) === true;
+  const slugCandidate = session.github_app_slug || discoveredSlug;
+  const slug =
+    slugCandidate && /^[a-zA-Z0-9-]+$/.test(slugCandidate) ? slugCandidate : "";
+  const providedInstallURL = session.github_install_url || "";
+  const safeInstallURL =
+    providedInstallURL === "/auth/github/install" ||
+    /^https:\/\/github\.com\/apps\/[a-zA-Z0-9-]+\/installations\/new\/?$/.test(
+      providedInstallURL,
+    )
+      ? providedInstallURL
+      : "";
+  const installHref =
+    appConfigured && (slug || safeInstallURL)
+      ? "/auth/github/install"
+      : slug
+        ? `https://github.com/apps/${slug}/installations/new`
+        : safeInstallURL.startsWith("https://")
+          ? safeInstallURL
+          : "";
+  const credits = session.workspace?.credits ?? 0;
+  const workspaceID = session.workspace?.id;
 
   useEffect(() => {
-    void loadRepositories();
-  }, [loadRepositories]);
-
+    setLocal(
+      ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname),
+    );
+  }, []);
+  const load = useCallback(async () => {
+    if (!canList || !workspaceID) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setStatus("loading");
+    setError("");
+    try {
+      const result = await api<GitHubReposResponse>(
+        "/api/v1/github/repositories",
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      const list = result.repositories || [];
+      setDiscoveredSlug(result.app_slug || "");
+      setRepos(list);
+      setChecked(
+        Object.fromEntries(
+          list
+            .filter((r) => r.checked)
+            .map((r) => [r.full_name.toLowerCase(), true]),
+        ),
+      );
+      setStatus("ready");
+    } catch (e) {
+      if (!controller.signal.aborted) {
+        setError(
+          e instanceof Error ? e.message : "Could not load repositories.",
+        );
+        setStatus("error");
+      }
+    } finally {
+      if (request.current === controller) request.current = null;
+    }
+  }, [canList, workspaceID]);
+  useEffect(() => {
+    setRepos([]);
+    setDiscoveredSlug("");
+    setChecked({});
+    setQuery("");
+    setOwnerFilter("all");
+    setStatus("idle");
+    void load();
+    return () => {
+      request.current?.abort();
+      request.current = null;
+      saveRequest.current?.abort();
+      saveRequest.current = null;
+    };
+  }, [load]);
+  const selected = useMemo(
+    () => repos.filter((r) => checked[r.full_name.toLowerCase()]),
+    [repos, checked],
+  );
   const owners = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const r of repos) {
-      counts.set(r.owner, (counts.get(r.owner) || 0) + 1);
-    }
-    return Array.from(counts.entries()).map(([owner, count]) => ({ owner, count }));
+    for (const repo of repos)
+      counts.set(repo.owner, (counts.get(repo.owner) || 0) + 1);
+    return Array.from(counts, ([owner, count]) => ({ owner, count }));
   }, [repos]);
-
-  const filteredRepos = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return repos.filter((r) => {
-      if (ownerFilter !== "all" && r.owner.toLowerCase() !== ownerFilter.toLowerCase()) {
-        return false;
-      }
-      if (!q) return true;
-      return r.full_name.toLowerCase().includes(q);
-    });
-  }, [ownerFilter, query, repos]);
-
-  const selectedRepos = useMemo(
-    () => repos.filter((r) => checkedKeys[r.full_name.toLowerCase()]),
-    [checkedKeys, repos],
+  const visible = useMemo(
+    () =>
+      repos.filter(
+        (repo) =>
+          (ownerFilter === "all" ||
+            repo.owner.toLowerCase() === ownerFilter.toLowerCase()) &&
+          repo.full_name.toLowerCase().includes(query.trim().toLowerCase()),
+      ),
+    [repos, query, ownerFilter],
   );
-
-  function toggleRepo(fullName: string) {
-    const key = fullName.toLowerCase();
-    setCheckedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
-  }
-
-  function selectAllVisible() {
-    setCheckedKeys((prev) => {
-      const next = { ...prev };
-      for (const r of filteredRepos) {
-        next[r.full_name.toLowerCase()] = true;
-      }
-      return next;
-    });
-  }
-
-  function clearVisible() {
-    setCheckedKeys((prev) => {
-      const next = { ...prev };
-      for (const r of filteredRepos) {
-        delete next[r.full_name.toLowerCase()];
-      }
-      return next;
-    });
-  }
-
-  async function saveSelection() {
+  const cost = selected.filter(needsScan).length;
+  const insufficient = cost > credits;
+  const hasActive = repos.some((r) => r.checked);
+  const canSave =
+    !saving &&
+    (selected.length > 0 || hasActive) &&
+    !insufficient &&
+    (cost === 0 || appConfigured);
+  async function save() {
+    if (!canSave) return;
+    const controller = new AbortController();
+    saveRequest.current = controller;
     setSaving(true);
     setError("");
     try {
-      const payload = {
-        selected: selectedRepos.map((r) => ({
-          id: r.id,
-          installation_id: r.installation_id,
-          full_name: r.full_name,
-          default_branch: r.default_branch,
-          is_private: r.is_private,
-        })),
-      };
-      const dash = await api<Dashboard>("/api/v1/github/repositories/selection", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      setDashboard(dash);
-      const count = selectedRepos.length;
+      const dashboard = await api<Dashboard>(
+        "/api/v1/github/repositories/selection",
+        {
+          method: "POST",
+          signal: controller.signal,
+          body: JSON.stringify({
+            selected: selected.map((r) => ({
+              id: r.id,
+              installation_id: r.installation_id,
+              full_name: r.full_name,
+              default_branch: r.default_branch,
+              is_private: r.is_private,
+            })),
+          }),
+        },
+      );
+      if (controller.signal.aborted) return;
+      setDashboard(dashboard);
+      void refreshSession();
       showToast(
-        count === 0
-          ? "Paused all repositories"
-          : `TrimCI active on ${count} repositor${count === 1 ? "y" : "ies"}`,
+        selected.length ? "Repository selection saved" : "Repositories paused",
       );
       onSaved?.();
       onClose?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save repository selection.");
+    } catch (e) {
+      if (!controller.signal.aborted)
+        setError(
+          e instanceof Error
+            ? e.message
+            : "Could not save repository selection.",
+        );
     } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleConnectGitHub() {
-    setError("");
-    setConnecting(true);
-    try {
-      await startGitHubConnect(session, "install");
-    } catch (err) {
-      setConnecting(false);
-      setError(err instanceof Error ? err.message : "Could not connect to GitHub.");
-    }
-  }
-
-  async function handlePublicScan(e: FormEvent) {
-    e.preventDefault();
-    const cleaned = publicSlug
-      .trim()
-      .replace(/^https?:\/\/github\.com\//i, "")
-      .replace(/\/+$/, "")
-      .replace(/\.git$/i, "");
-    if (!/^[\w.-]+\/[\w.-]+$/.test(cleaned)) {
-      setError("Enter owner/repository or a GitHub repository URL.");
-      return;
-    }
-    setScanningPublic(true);
-    setError("");
-    try {
-      const dash = await api<Dashboard>("/api/v1/audit-github", {
-        method: "POST",
-        body: JSON.stringify({ repo: cleaned }),
-      });
-      setDashboard(dash);
-      const added = dash.repositories.find(
-        (rv) => rv.repository.full_name.toLowerCase() === cleaned.toLowerCase(),
-      );
-      onSaved?.();
-      onClose?.();
-      if (added) {
-        router.push(repoHref(added.repository.full_name));
+      if (saveRequest.current === controller) {
+        saveRequest.current = null;
+        setSaving(false);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not scan that repository.");
-    } finally {
-      setScanningPublic(false);
     }
   }
-
+  async function checkConfig() {
+    setChecking(true);
+    setConfigError("");
+    try {
+      await refreshSession();
+      if (canList) await load();
+    } catch (e) {
+      setConfigError(
+        e instanceof Error ? e.message : "Could not refresh configuration.",
+      );
+    } finally {
+      setChecking(false);
+    }
+  }
   return (
-    <div className={variant === "modal" ? "repo-picker repo-picker-modal" : "card repo-picker"}>
+    <div
+      className={
+        variant === "modal"
+          ? "repo-picker repo-picker-modal"
+          : "card repo-picker"
+      }
+    >
       <div className="repo-picker-head">
         <div>
           <div className="repo-picker-kicker">
-            <GitHubMark size={14} />
-            <span>GitHub Repositories</span>
+            <FolderGit2 size={15} /> GitHub repositories
           </div>
-          <h2 id={headingId}>
-            {isGitHubConnected ? "Choose where TrimCI runs" : "Connect GitHub to pick repositories"}
-          </h2>
+          <h2 id={headingId}>Select repositories</h2>
           <p className="repo-picker-sub">
-            {isGitHubConnected
-              ? "Check the repositories you want TrimCI to audit and monitor. That’s it — no secrets or tokens needed."
-              : "Connect your GitHub account in one click, then check the repositories you want TrimCI to run on."}
+            Choose the repositories for this organization. A new or failed scan
+            uses 1 credit. {credits} credits available.{" "}
+            <Link href="/settings#billing">View credits</Link>
           </p>
         </div>
-
-        <div className="repo-picker-head-actions">
-          {isGitHubConnected ? (
-            <>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void loadRepositories()}
-                disabled={loadingRepos || saving}
-                title="Refresh repository list from GitHub"
-              >
-                <RefreshCw size={14} className={loadingRepos ? "spin-icon" : ""} aria-hidden="true" />
-                Refresh
-              </button>
-              <a href={installUrl} className="btn btn-sm">
-                Add repos on GitHub
-                <ArrowUpRight size={14} aria-hidden="true" />
-              </a>
-            </>
-          ) : null}
-          {variant === "modal" && onClose ? (
-            <button
-              type="button"
-              className="repo-picker-close"
-              onClick={onClose}
-              disabled={saving || scanningPublic}
-              aria-label="Close"
-            >
-              <X size={18} />
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {!isGitHubConnected ? (
-        <div className="repo-picker-connect">
+        {onClose && (
           <button
             type="button"
-            className="btn btn-primary btn-lg repo-connect-cta"
-            onClick={() => void handleConnectGitHub()}
-            disabled={connecting}
+            className="repo-picker-close"
+            onClick={onClose}
+            disabled={saving}
+            aria-label="Close"
           >
-            {connecting ? (
+            <X size={18} />
+          </button>
+        )}
+      </div>
+      {!appConfigured && (
+        <div className="repo-setup-notice">
+          <strong>GitHub App signing is not configured</strong>
+          <p>
+            {local ? (
               <>
-                <Loader2 size={18} className="spin-icon" aria-hidden="true" />
-                Connecting to GitHub…
+                From the repository root, run <code>make setup-github-app</code>{" "}
+                and enter the app ID, slug, and path to its .pem file in the
+                terminal.
               </>
             ) : (
-              <>
-                <GitHubMark size={18} />
-                Connect GitHub & choose repositories
-              </>
-            )}
-          </button>
-
-          <div className="repo-public-toggle">
-            <button
-              type="button"
-              className="text-action"
-              onClick={() => setShowPublicScan((v) => !v)}
-            >
-              {showPublicScan ? "Hide public URL scan" : "Or scan a public repository by URL"}
-              <ArrowRight size={13} />
-            </button>
-          </div>
-
-          {showPublicScan ? (
-            <form className="repo-public-form" onSubmit={(e) => void handlePublicScan(e)}>
-              <input
-                className="input"
-                value={publicSlug}
-                onChange={(e) => setPublicSlug(e.target.value)}
-                placeholder="owner/repository (e.g. cli/cli)"
-                aria-label="Public GitHub repository"
-                required
-                disabled={scanningPublic}
-              />
-              <button type="submit" className="btn" disabled={scanningPublic}>
-                {scanningPublic ? "Scanning…" : "Scan public repo"}
-              </button>
-            </form>
-          ) : null}
-
-          {error ? (
-            <p className="repo-picker-error" role="alert">
-              {error}
+              "Ask an administrator to configure the GitHub App signing credentials."
+            )}{" "}
+            Repository scans are unavailable until setup is complete.
+          </p>
+          {configError && (
+            <p role="alert" className="repo-picker-error">
+              {configError}
             </p>
-          ) : null}
+          )}
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void checkConfig()}
+            disabled={checking}
+          >
+            {checking ? "Checking…" : "Check again"}
+          </button>
         </div>
-      ) : loadingRepos ? (
+      )}
+      {!canList ? (
         <div className="repo-picker-empty">
-          <Loader2 size={22} className="spin-icon" aria-hidden="true" />
-          <p>Loading repositories from your GitHub account…</p>
+          <FolderGit2 size={24} />
+          <h3>Repository access unavailable</h3>
+          <p>
+            {appConfigured
+              ? "Reconnect GitHub to browse installations."
+              : "Complete GitHub App setup to browse installed repositories."}
+          </p>
+          {installHref ? (
+            <a className="btn" href={installHref}>
+              Manage GitHub App <ArrowUpRight size={14} />
+            </a>
+          ) : (
+            <p>Ask your administrator for the GitHub App installation link.</p>
+          )}
+        </div>
+      ) : status === "loading" || status === "idle" ? (
+        <div className="repo-picker-empty">
+          <Loader2 size={22} className="spin-icon" />
+          <p>Loading repositories from GitHub…</p>
+        </div>
+      ) : status === "error" ? (
+        <div className="repo-picker-empty">
+          <h3>Could not load repositories</h3>
+          <p role="alert">{error}</p>
+          <button type="button" className="btn" onClick={() => void load()}>
+            <RefreshCw size={14} /> Try again
+          </button>
         </div>
       ) : repos.length === 0 ? (
         <div className="repo-picker-empty">
-          <FolderGit2 size={26} aria-hidden="true" />
-          <h3>No repositories granted yet</h3>
+          <FolderGit2 size={24} />
+          <h3>No installed repositories found</h3>
           <p>
-            Install the TrimCI GitHub App on your personal account or organization to list your repositories
-            here.
+            Install the GitHub App or grant it access to repositories, then
+            refresh.
           </p>
-          <div className="actions" style={{ justifyContent: "center", marginTop: 12 }}>
-            <a href={installUrl} className="btn btn-primary">
-              <GitHubMark size={16} />
-              Install TrimCI on GitHub
-            </a>
-            <button type="button" className="btn" onClick={() => void loadRepositories()}>
-              <RefreshCw size={14} />
-              Refresh list
+          {local && (
+            <p>
+              App owners: grant repository read access to metadata, contents,
+              Actions, and pull requests.{" "}
+              {slug && (
+                <a
+                  href={`https://github.com/settings/apps/${slug}/permissions`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Review app permissions ↗
+                </a>
+              )}
+            </p>
+          )}
+          <div className="actions">
+            {installHref ? (
+              <a className="btn btn-primary" href={installHref}>
+                Install or manage on GitHub <ArrowUpRight size={14} />
+              </a>
+            ) : (
+              <p>Ask your administrator for the installation link.</p>
+            )}
+            <button type="button" className="btn" onClick={() => void load()}>
+              <RefreshCw size={14} /> Refresh
             </button>
           </div>
-          {error ? (
-            <p className="repo-picker-error" role="alert">
-              {error}
-            </p>
-          ) : null}
         </div>
       ) : (
         <>
           <div className="repo-picker-toolbar">
-            <div className="repo-search-box">
-              <Search size={14} aria-hidden="true" />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter owner/repository…"
-                aria-label="Filter repositories"
-              />
-            </div>
-
-            {owners.length > 1 ? (
-              <div className="repo-owner-pills" role="tablist" aria-label="Filter by GitHub owner">
+            <div className="repo-picker-toolbar-row">
+              <label className="repo-search-box">
+                <Search size={14} />
+                <input
+                  type="search"
+                  aria-label="Filter repositories"
+                  placeholder="Filter repositories…"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </label>
+              <div className="repo-toolbar-actions">
                 <button
                   type="button"
-                  className={ownerFilter === "all" ? "owner-pill is-active" : "owner-pill"}
-                  onClick={() => setOwnerFilter("all")}
+                  className="btn btn-sm"
+                  onClick={() => void load()}
+                  disabled={saving}
                 >
-                  All <span>{repos.length}</span>
+                  <RefreshCw size={14} /> Refresh
                 </button>
-                {owners.map((o) => (
-                  <button
-                    key={o.owner}
-                    type="button"
-                    className={ownerFilter === o.owner ? "owner-pill is-active" : "owner-pill"}
-                    onClick={() => setOwnerFilter(o.owner)}
-                  >
-                    {o.owner} <span>{o.count}</span>
-                  </button>
-                ))}
+                {installHref && (
+                  <a href={installHref} className="btn btn-sm">
+                    Manage on GitHub <ArrowUpRight size={14} />
+                  </a>
+                )}
               </div>
-            ) : null}
-
-            <div className="repo-bulk-btns">
-              <button type="button" onClick={selectAllVisible} disabled={!filteredRepos.length || saving}>
-                Select all
-              </button>
-              <span aria-hidden="true">·</span>
-              <button type="button" onClick={clearVisible} disabled={!selectedRepos.length || saving}>
-                Clear
-              </button>
+            </div>
+            <div className="repo-picker-toolbar-row">
+              {owners.length > 1 ? (
+                <div
+                  className="repo-owner-pills"
+                  role="group"
+                  aria-label="Filter by GitHub owner"
+                >
+                  <button
+                    type="button"
+                    className={
+                      ownerFilter === "all"
+                        ? "owner-pill is-active"
+                        : "owner-pill"
+                    }
+                    aria-pressed={ownerFilter === "all"}
+                    onClick={() => setOwnerFilter("all")}
+                  >
+                    All <span>{repos.length}</span>
+                  </button>
+                  {owners.map(({ owner, count }) => (
+                    <button
+                      key={owner}
+                      type="button"
+                      className={
+                        ownerFilter === owner
+                          ? "owner-pill is-active"
+                          : "owner-pill"
+                      }
+                      aria-pressed={ownerFilter === owner}
+                      onClick={() => setOwnerFilter(owner)}
+                    >
+                      {owner} <span>{count}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="repo-visible-note">
+                  {visible.length} available
+                </span>
+              )}
+              <div className="repo-bulk-btns">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChecked((old) => ({
+                      ...old,
+                      ...Object.fromEntries(
+                        visible.map((r) => [r.full_name.toLowerCase(), true]),
+                      ),
+                    }))
+                  }
+                >
+                  Select visible
+                </button>
+                <span>·</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChecked((old) => {
+                      const next = { ...old };
+                      for (const repo of visible)
+                        delete next[repo.full_name.toLowerCase()];
+                      return next;
+                    })
+                  }
+                >
+                  Clear visible
+                </button>
+              </div>
             </div>
           </div>
-
-          <div className="repo-checklist" role="group" aria-label="Available GitHub repositories">
-            {filteredRepos.length === 0 ? (
-              <div className="empty-inline">No repositories match “{query}”.</div>
-            ) : (
-              filteredRepos.map((repo) => {
-                const isChecked = Boolean(checkedKeys[repo.full_name.toLowerCase()]);
+          <div
+            className="repo-checklist"
+            role="group"
+            aria-label="Available GitHub repositories"
+          >
+            {visible.length ? (
+              visible.map((repo) => {
+                const selected = Boolean(checked[repo.full_name.toLowerCase()]);
                 return (
                   <label
-                    key={repo.full_name}
-                    className={isChecked ? "repo-check-row is-checked" : "repo-check-row"}
+                    key={repo.id}
+                    className={
+                      selected ? "repo-check-row is-checked" : "repo-check-row"
+                    }
                   >
                     <input
                       type="checkbox"
-                      checked={isChecked}
-                      onChange={() => toggleRepo(repo.full_name)}
+                      checked={selected}
                       disabled={saving}
+                      onChange={() =>
+                        setChecked((old) => ({
+                          ...old,
+                          [repo.full_name.toLowerCase()]: !selected,
+                        }))
+                      }
                     />
-                    <span className="repo-checkbox-ui" aria-hidden="true">
-                      {isChecked ? <Check size={13} strokeWidth={2.8} /> : null}
+                    <span className="repo-checkbox-ui">
+                      {selected && <Check size={13} />}
                     </span>
-
                     <span className="repo-check-main">
                       <span className="repo-check-title">
-                        <span className="repo-check-owner">{repo.owner} /</span>{" "}
-                        <strong>{repo.name}</strong>
+                        <strong>{repo.full_name}</strong>
                       </span>
                       <span className="repo-check-meta">
-                        <span className="repo-vis-pill">
-                          {repo.is_private ? (
-                            <>
-                              <Lock size={11} aria-hidden="true" /> Private
-                            </>
-                          ) : (
-                            <>
-                              <Globe size={11} aria-hidden="true" /> Public
-                            </>
-                          )}
-                        </span>
-                        <span className="repo-branch-pill">
-                          <GitBranch size={11} aria-hidden="true" />
-                          {repo.default_branch}
-                        </span>
-                        {repo.checked ? <span className="repo-active-pill">Running</span> : null}
+                        {repo.is_private ? "Private" : "Public"} ·{" "}
+                        {repo.default_branch} ·{" "}
+                        {needsScan(repo)
+                          ? "1 credit to scan"
+                          : repo.backfill_status === "scanning"
+                            ? "Scanning"
+                            : "Previously scanned"}
+                        {repo.checked ? " · Active" : ""}
                       </span>
                     </span>
                   </label>
                 );
               })
+            ) : (
+              <div className="empty-inline">
+                No repositories match “{query}”.
+              </div>
             )}
           </div>
-
-          {error ? (
+          {error && (
             <p className="repo-picker-error" role="alert">
               {error}
             </p>
-          ) : null}
-
+          )}
           <div className="repo-picker-foot">
             <div className="repo-picker-count">
-              <strong>{selectedRepos.length}</strong> of {repos.length}{" "}
-              {repos.length === 1 ? "repository" : "repositories"} checked
+              <strong>{selected.length}</strong> selected · {cost}{" "}
+              {cost === 1 ? "credit" : "credits"} to scan · {credits} available
+              {(insufficient || credits === 0) && (
+                <>
+                  {" "}
+                  ·{" "}
+                  {session.billing_configured ? (
+                    <Link href="/settings#billing">Add credits</Link>
+                  ) : (
+                    <span>
+                      Credit purchases are unavailable; contact your
+                      administrator.
+                    </span>
+                  )}
+                </>
+              )}
+              {cost > 0 && !appConfigured && (
+                <p>Configure GitHub App signing to start scans.</p>
+              )}
             </div>
             <div className="repo-picker-foot-actions">
-              {variant === "modal" && onClose ? (
-                <button type="button" className="btn" onClick={onClose} disabled={saving}>
+              {onClose && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={onClose}
+                  disabled={saving}
+                >
                   Cancel
                 </button>
-              ) : (
-                <Link href="/audit" className="btn">
-                  Paste YAML instead
-                </Link>
               )}
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => void saveSelection()}
-                disabled={saving || (selectedRepos.length === 0 && !hadInitialActive)}
+                disabled={!canSave}
+                onClick={() => void save()}
               >
-                {saving ? (
-                  <>
-                    <Loader2 size={15} className="spin-icon" aria-hidden="true" />
-                    Auditing selected repositories…
-                  </>
-                ) : selectedRepos.length === 0 ? (
-                  "Pause all repositories"
-                ) : (
-                  <>
-                    <Check size={15} aria-hidden="true" />
-                    {hadInitialActive
-                      ? `Save & run on ${selectedRepos.length} ${selectedRepos.length === 1 ? "repo" : "repos"}`
-                      : `Run TrimCI on ${selectedRepos.length} ${selectedRepos.length === 1 ? "repo" : "repos"}`}
-                  </>
-                )}
+                {saving
+                  ? "Saving…"
+                  : selected.length
+                    ? "Save selection"
+                    : "Pause all repositories"}
               </button>
             </div>
           </div>
