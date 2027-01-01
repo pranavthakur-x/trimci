@@ -1,0 +1,60 @@
+{
+  "plan": {
+    "blocks": 6,
+    "margin": 2,
+    "tolerated_loss": 1,
+    "cap_cents": 100
+  },
+  "independent_randomized": true,
+  "spend_cents": 20,
+  "pairs": [
+    {
+      "block": "example-1",
+      "baseline": 100,
+      "candidate": 90,
+      "matched": true,
+      "parity": "passed",
+      "secondary": "passed"
+    },
+    {
+      "block": "example-2",
+      "baseline": 101,
+      "candidate": 90,
+      "matched": true,
+      "parity": "passed",
+      "secondary": "passed"
+    },
+    {
+      "block": "example-3",
+      "baseline": 102,
+      "candidate": 91,
+      "matched": true,
+      "parity": "passed",
+      "secondary": "passed"
+    },
+    {
+      "block": "example-4",
+      "baseline": 103,
+      "candidate": 91,
+      "matched": true,
+      "parity": "passed",
+      "secondary": "passed"
+    },
+    {
+      "block": "example-5",
+      "baseline": 104,
+      "candidate": 92,
+      "matched": true,
+      "parity": "passed",
+      "secondary": "passed"
+    },
+    {
+      "block": "example-6",
+      "baseline": 105,
+      "candidate": 92,
+      "matched": true,
+      "parity": "passed",
+      "secondary": "passed"
+    }
+  ]
+}

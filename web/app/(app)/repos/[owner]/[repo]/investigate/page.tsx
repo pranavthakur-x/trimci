@@ -5,12 +5,14 @@ import { useParams } from "next/navigation";
 import { RepoHeader } from "@/components/RepoHeader";
 import { useWorkspace } from "@/components/WorkspaceProvider";
 import { api } from "@/lib/api";
+import { WorkflowEvidence } from "@/components/WorkflowEvidence";
 import { StepBreakdown } from "@/components/RunEvidence";
 import { runEvidenceEnabled } from "@/lib/runEvidence";
 import type { StepProfile } from "@/lib/types";
 import { findRepo, repoFindings } from "@/lib/format";
 
 type Report = {
+  notes_historical?: boolean;
   profile?: StepProfile;
   workflows: {
     path: string;
@@ -43,7 +45,7 @@ type InvestigationPayload = {
 
 export default function RepoFailuresPage() {
   const params = useParams<{ owner: string; repo: string }>();
-  const { dashboard } = useWorkspace();
+  const { dashboard, session } = useWorkspace();
   const rv =
     dashboard &&
     findRepo(
@@ -81,17 +83,8 @@ export default function RepoFailuresPage() {
 
   if (!dashboard) return <div className="page-body">Loading repository…</div>;
   if (!rv) return <div className="page-body">Repository not found.</div>;
-  if (!result || result.id !== id)
-    return (
-      <>
-        <RepoHeader dash={dashboard} rv={rv} tab="investigate" />
-        <div className="page-body" role="status">
-          Loading performance and failures…
-        </div>
-      </>
-    );
-
-  const { data, error } = result;
+  const current = result?.id === id ? result : null;
+  const { data, error } = current ?? {};
   const report = data?.report;
   const overlaps = repoFindings(dashboard, rv.repository.id).filter(
     (f) => f.status === "open" && f.evidence?.replay?.overlaps,
@@ -100,12 +93,25 @@ export default function RepoFailuresPage() {
     <>
       <RepoHeader dash={dashboard} rv={rv} tab="investigate" />
       <div className="page-body failures-layout">
-        {error ? (
+        {rv.evidence_repo_id && (
+          <WorkflowEvidence
+            key={[session.workspace?.id, session.login, rv.evidence_repo_id].join("/")}
+            repoId={rv.evidence_repo_id}
+            repo={rv.repository.full_name}
+            findings={repoFindings(dashboard, rv.repository.id)}
+          />
+        )}
+        {!current ? (
+          <p role="status">Loading performance and failures…</p>
+        ) : error ? (
           <p className="review-warning" role="alert">
             {error}
           </p>
         ) : (
           <>
+            {report?.notes_historical && (
+              <p role="status">Saved notes are historical. Their workflow revision or evidence has changed.</p>
+            )}
             {runEvidenceEnabled && (
               <StepBreakdown
                 repo={rv.repository.full_name}

@@ -54,6 +54,8 @@ export async function proxyToAPI(
     "x-github-delivery",
     "x-github-event",
     "stripe-signature",
+    "idempotency-key",
+    "if-match",
   ]) {
     const val = req.headers.get(whHeader);
     if (val) headers.set(whHeader, val);

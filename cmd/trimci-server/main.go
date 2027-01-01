@@ -56,7 +56,10 @@ func main() {
 
 	bootCtx, bootSpan := obs.StartSpan(rootCtx, "server.Bootstrap")
 
-	var st store.Store
+	var st interface {
+		store.Store
+		store.EvidenceStore
+	}
 	var jq queue.Queue
 	var pgStore *store.PostgresStore
 
@@ -99,6 +102,11 @@ func main() {
 	alerts := obs.NewAlertNotifier(os.Getenv("TRIMCI_ALERT_WEBHOOK_URL"), os.Getenv("TRIMCI_ENV"), 5*time.Minute)
 
 	teamService := teams.New(st)
+	evidenceWorkspaces := workspaceSet(os.Getenv("TRIMCI_EVIDENCE_WORKSPACES"))
+	var collector *ghapp.AttemptCollector
+	if producers := workspaceSet(os.Getenv("TRIMCI_EVIDENCE_COLLECT_WORKSPACES")); len(producers) > 0 {
+		collector = &ghapp.AttemptCollector{Queue: jq, Workspaces: producers, Grants: teamService, Store: st}
+	}
 	// Register durable async queue worker handlers
 	wp := queue.NewWorkerPool(jq, 250*time.Millisecond)
 	wp.SetAlertNotifier(alerts)
@@ -147,11 +155,12 @@ func main() {
 			return nil
 		}
 		scanOrch := ghapp.NewOrchestrator(st, ghapp.WithRepositoryIdentity(gw, p.RepoID), ae, pe, ct)
-		_, err := scanOrch.SyncAndAuditRepository(ctx, p.InstallationID, p.Owner, p.Repo, true)
+		result, err := scanOrch.SyncAndAuditRepository(ctx, p.InstallationID, p.Owner, p.Repo, true)
 		if err != nil && (job.Attempt >= job.MaxAttempts || !apperr.CodeOf(err).IsRetryable()) {
 			refund()
 		}
 		if err == nil {
+			collector.ObserveHistory(ctx, gw, result.Repo, result.RunHints)
 			_ = teamService.FinishScan(context.WithoutCancel(ctx), p.WorkspaceID, p.RepoID, p.ChargeKey, false)
 		}
 		return err
@@ -176,6 +185,7 @@ func main() {
 		_, err := orch.HandleIssueCheckboxEdit(ctx, p.RepoID, p.IssueNumber, p.BeforeBody, p.AfterBody)
 		return err
 	})
+	var webSrv *web.Server
 	wp.Register(queue.JobSavingsRecompute, func(ctx context.Context, job *queue.Job) error {
 		var p struct {
 			RepoID   int64     `json:"repo_id"`
@@ -208,6 +218,10 @@ func main() {
 				return err
 			}
 			if err := st.RecordWorkflowJobs(ctx, jobs); err != nil {
+				return err
+			}
+			collector.Observe(ctx, gw, repo, []domain.WorkflowRun{run})
+			if err := webSrv.ScheduleInstalledAI(ctx, run); err != nil {
 				return err
 			}
 		}
@@ -279,6 +293,8 @@ func main() {
 	}
 
 	webSrv, wErr := web.NewServer(web.ServerConfig{
+		EvidenceWorkspaces:    evidenceWorkspaces,
+		EvidenceCollector:     collector,
 		GitHubWebhookSecret:   os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		StripeWebhookSecret:   os.Getenv("STRIPE_WEBHOOK_SECRET"),
 		GitHubClientID:        os.Getenv("GITHUB_CLIENT_ID"),
@@ -307,6 +323,8 @@ func main() {
 		bootSpan.End(&wErr)
 		os.Exit(1)
 	}
+	wp.Register(queue.JobEvidenceHistory, collector.HistoryHandler(gw, st))
+	wp.Register(queue.JobInstalledAI, webSrv.RunInstalledAI)
 	orch.SetReviewer(webSrv.AssistClient())
 
 	httpServer := &http.Server{
@@ -314,13 +332,16 @@ func main() {
 		Handler:           webSrv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      65 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
 	bootSpan.End(nil)
 
 	go wp.Run(rootCtx, 4)
+	go orch.MonitorRegressions(rootCtx)
+	go orch.RecoverDrafts(rootCtx)
+	go webSrv.RunPublicScans(rootCtx)
 
 	// Periodic self-healing janitor: wakes expired 30-day snoozes, expires zombie Draft PRs, prunes expired sessions, and reaps stuck queue jobs.
 	go func() {
@@ -333,6 +354,7 @@ func main() {
 			case now := <-ticker.C:
 				_, _ = janitor.RunMaintenanceSweep(rootCtx, st, jq, now.UTC())
 				webSrv.PruneExpiredSessions(rootCtx)
+				webSrv.PurgePublicScans(rootCtx)
 				if _, err := teamService.ReconcileOrphanScans(rootCtx, now.UTC().Add(-15*time.Minute)); err != nil {
 					logger.Error("scan reconciliation failed", slog.Any("error", err))
 					alerts.Notify(rootCtx, obs.AlertCritical, "scan_reconcile_failed", "scan_reconcile_failed", "Orphan scan credit reconciliation failed", err.Error())
@@ -365,6 +387,16 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+}
+
+func workspaceSet(raw string) map[string]bool {
+	ids := map[string]bool{}
+	for id := range strings.SplitSeq(raw, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
 }
 
 func loadPrivateKey() []byte {

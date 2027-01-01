@@ -2,6 +2,24 @@
 
 TrimCI reviews GitHub Actions workflows, estimates runner costs and investigates evidence from connected repositories. The Next.js interface is in [web](web/README.md); the Go server provides the API, GitHub integration and CLI. A GitHub account and an organization workspace are required for product actions. The service starts empty and does not create sample repositories.
 
+The [workflow evidence guide](docs/evidence-pilot.md) adds read-only investigations for feedback time, runner usage and failures. Collection and the investigation panel are disabled by default and can be enabled independently per workspace.
+
+The [production low-level design](docs/research/lld/production/README.md) covers the full planned product, including public scans, the [AI investigator](docs/research/lld/production/ai.md), approved experiments and measured outcomes. See the [implementation order and release criteria](docs/research/lld/production/release.md) for remaining work.
+
+## Public repository scans
+
+In Overview, an organization owner or admin can start a free, read-only public scan. TrimCI queues it immediately and shows progress, cancellation and recent scans for the active workspace. Public scans never bind an installation. Each workspace can have three active public scans. A PostgreSQL deployment resumes interrupted scans from completed workflows and verified job pages. When GitHub supplies a usable quota reset, the worker can requeue the scan within its lifetime. In-memory development data lasts only for the process lifetime.
+
+The worker uses anonymous GitHub requests. It samples at most 12 workflows and 16 attempts in the last 14 days, with up to eight attempts per workflow. The job view displays up to 50 same-repository jobs per workflow. Coverage is partial, including when API quotas constrain collection. Checks of the current default branch are separate from historical run evidence.
+
+Reports expire after 24 hours. When public verification is older than five minutes, use **Verify public access** to check the repository identity again. Opening a report does not contact GitHub or an AI provider.
+
+**Investigate with AI** runs manually or once on the first workflow when a manager explicitly selects a goal at scan submission. The model can inspect up to 20 numerical job summaries, bounded counts and simulations. A verified decision costs one credit. The protocol is a review proposal. It cannot change the repository. See [implementation status and local verification](docs/production-status.md) for tool limits, billing, history, draft controls, the paired experiment CLI and remaining release work.
+
+For installed repositories, an owner can select one workflow and goal per repository for automatic investigation after eligible completed runs. Each repository has a limit of one automatic investigation per UTC day. See [controlled operations](docs/controlled-operations.md) for setup, experiment execution, billing reconciliation, approval and reversal.
+
+API clients should send `POST /api/v2/scans` with a unique `Idempotency-Key` (16–128 letters, digits, hyphens or underscores) and body `{"source":"public","repo":"fastapi/fastapi"}`. Follow the returned `Location` to poll. The old public-import POST now returns the same 202 receipt and generates a key if omitted.
+
 ## Run locally
 
 Use Go 1.26 and Node.js 22 with npm. On the machine running the server, register a GitHub OAuth App at https://github.com/settings/applications/new using `http://localhost:3000` as the homepage and `http://localhost:3000/auth/github/callback` as the authorization callback. Then run this command in an interactive terminal at the repository root:
@@ -45,7 +63,7 @@ After signing in, create an organization or accept an invitation sent to a verif
 
 ## Credits and invitations
 
-New workspaces start with `TRIMCI_INITIAL_CREDITS` credits (default `0`). Processing requires credits: workflow review, workflow comparison, finding explanation or chat and each initial repository scan cost one credit. An eligible opened or synchronized pull request guardrail check that produces an advisory also costs one credit; ignored, unchanged, invalid and failed checks do not. Passive viewing and observation are free. Failed scans are refunded; a completed paid review can collect benchmark evidence. A workspace without enough credits cannot start paid processing.
+New workspaces start with `TRIMCI_INITIAL_CREDITS` credits (default `0`). Processing requires credits: workflow review, workflow comparison, finding explanation or chat and each initial installed repository scan cost one credit. An eligible opened or synchronized pull request guardrail check that produces an advisory also costs one credit; ignored, unchanged, invalid and failed checks do not. Passive viewing and observation are free. Failed scans are refunded; a completed paid review can collect benchmark evidence. A workspace without enough credits cannot start paid processing.
 
 Configure `STRIPE_SECRET_KEY`, `STRIPE_PRICE_CREDITS` (a one-time price), `STRIPE_WEBHOOK_SECRET`, and optionally `TRIMCI_CREDIT_PACK_SIZE` (positive integer, default `100`). Send Stripe events to `/webhooks/stripe`, including `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Paid checkout sessions grant the configured pack once; signature and checkout metadata are verified. Test the complete flow with Stripe test credentials before deployment.
 

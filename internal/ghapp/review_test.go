@@ -84,7 +84,10 @@ func TestRealizedSavingsObservationWindowAndOwnership(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewMemoryStore()
 	o := ghapp.NewOrchestrator(st, nil, nil, nil, nil)
-	repo := domain.Repository{ID: 435, IsEnabled: true, FullName: "acme/web"}
+	repo := domain.Repository{ID: 435, InstallationID: 8, IsEnabled: true, FullName: "acme/web"}
+	if err := st.UpsertInstallation(ctx, domain.Installation{ID: 8}); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.UpsertRepository(ctx, repo); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +127,12 @@ func TestRealizedSavingsObservationWindowAndOwnership(t *testing.T) {
 	}
 	if err := st.RecordWorkflowJobs(ctx, jobs); err != nil {
 		t.Fatal(err)
+	}
+	if err := o.RecoverMeasurements(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.ListRealizedSavings(ctx); err != nil || len(rows) != 1 {
+		t.Fatal(err, rows)
 	}
 	for range 2 {
 		if err := o.RecomputeRealizedSavings(ctx, repo.ID); err != nil {

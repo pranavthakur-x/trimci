@@ -37,7 +37,10 @@ func (f *fakeGitHubGateway) FetchRecentTelemetry(_ context.Context, _ int64, _ d
 	return f.runs, f.jobs, nil, f.cacheSnap, f.openPRRefs, nil
 }
 
-func (f *fakeGitHubGateway) OpenSignedDraftPR(_ context.Context, _ int64, _ domain.Repository, branchName, _ string, _ []byte, _, _, _ string) (ghapp.CreatedPR, error) {
+func (f *fakeGitHubGateway) OpenSignedDraftPR(_ context.Context, _ int64, _ domain.Repository, branchName, _, _, _ string, _ []byte, _, _, _ string, stage ghapp.BeforeDraftSend) (ghapp.CreatedPR, error) {
+	if err := stage("base", "signed-sha-123"); err != nil {
+		return ghapp.CreatedPR{}, err
+	}
 	c := ghapp.CreatedPR{
 		Number:     100 + len(f.openedPRs) + 1,
 		NodeID:     "PR_node_1",
@@ -124,7 +127,7 @@ func TestOrchestrator_EndToEndBackfillCacheGCDraftPRBenchmarkAndCheckboxSnooze(t
 	now := time.Now().UTC()
 
 	cfg := domain.DefaultRepoConfig()
-	cfg.Mode = domain.ModeDraftPR
+	cfg.Mode = domain.ModeAutoPR
 	cfg.EnableCacheAutoCleaner = true
 	cfg.MinMonthlySavingsUSD = 5.0
 
@@ -132,6 +135,7 @@ func TestOrchestrator_EndToEndBackfillCacheGCDraftPRBenchmarkAndCheckboxSnooze(t
 	fakeGH := &fakeGitHubGateway{
 		repo: domain.Repository{
 			ID:             555,
+			IsEnabled:      true,
 			InstallationID: 88,
 			FullName:       "acme/app",
 			DefaultBranch:  "main",

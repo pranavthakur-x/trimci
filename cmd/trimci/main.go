@@ -46,6 +46,7 @@ func main() {
 		newVerifyCmd(),
 		newProbeSnippetCmd(),
 		newFieldTrialCmd(),
+		newEvalCmd(), newTrialCmd(), newReconcileCmd(), newMeasureCmd(), newRollbackCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -188,8 +189,13 @@ func newGuardrailCmd() *cobra.Command {
 			if gErr != nil {
 				return gErr
 			}
+			if rep.Before.Partial || rep.After.Partial {
+				fmt.Fprintln(cmd.OutOrStdout(), rep.MarkdownComment)
+				fmt.Fprintln(cmd.OutOrStdout(), "Monthly cost impact unknown.")
+				return nil
+			}
 			if !rep.HasCostIncrease {
-				fmt.Fprintf(cmd.OutOrStdout(), "✅ Zero CI cost regression detected (Delta: $%.2f/mo)\n", rep.MonthlyDeltaUSD)
+				fmt.Fprintf(cmd.OutOrStdout(), "No projected increase ($%.2f/month at %d runs and %d minutes per job).\n", rep.MonthlyDeltaUSD, rep.Scenario.MonthlyRuns, rep.Scenario.MinutesPerJob)
 				return nil
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), rep.MarkdownComment)
@@ -200,7 +206,7 @@ func newGuardrailCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().Float64Var(&monthlyRuns, "monthly-runs", 150, "Expected monthly workflow runs for cost projection")
+	cmd.Flags().Float64Var(&monthlyRuns, "monthly-runs", 0, "Expected monthly workflow runs for cost projection")
 	cmd.Flags().BoolVar(&failOnIncrease, "fail-on-increase", false, "Exit non-zero if monthly CI spend increases")
 	return cmd
 }

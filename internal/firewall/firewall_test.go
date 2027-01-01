@@ -139,3 +139,12 @@ func TestWatchdog_ZombieCronAndFlakyRerunTax(t *testing.T) {
 		t.Fatalf("expected 2 flaky rerun attempts ($2.00/mo), got %+v", got)
 	}
 }
+
+func TestGuardrailWithoutCadence(t *testing.T) {
+	before := []byte("on: push\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: make}]\n")
+	after := []byte(strings.Replace(string(before), "ubuntu-latest", "macos-latest", 1))
+	report, err := firewall.EvaluateWorkflowPRDiff(t.Context(), domain.Repository{IsPrivate: true}, "ci.yml", before, after, 0)
+	if err != nil || report.HasCostIncrease || !report.After.Partial || !strings.Contains(report.MarkdownComment, "Monthly impact unknown") || strings.Contains(report.MarkdownComment, "$") {
+		t.Fatal(err, report)
+	}
+}

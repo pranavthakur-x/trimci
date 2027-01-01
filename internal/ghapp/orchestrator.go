@@ -64,6 +64,7 @@ func NewOrchestrator(
 
 // SyncAuditResult summarizes a complete repository backfill, waste audit, cache GC, and Auto-PR pass.
 type SyncAuditResult struct {
+	RunHints       []domain.WorkflowRun `json:"-"`
 	Checks         []validation.Check
 	Repo           domain.Repository
 	Findings       []domain.Finding
@@ -217,6 +218,7 @@ func (o *Orchestrator) SyncAndAuditRepository(
 		}
 	}
 	out.Repo = repo
+	out.RunHints = runs
 	if readOnlyCLI {
 		out.Checks = validation.Repository(ctx, repo, workflows).Checks
 		return out, nil
@@ -235,8 +237,8 @@ func (o *Orchestrator) SyncAndAuditRepository(
 		}
 	}
 
-	// Open silent Draft PRs up to MaxOpenPRs cap when not in Read-Only mode
-	if repo.Config.Mode != domain.ModeReadOnly && repo.Config.MaxOpenPRs > 0 {
+	// Only auto-pr grants standing permission. draft-pr requires an exact owner approval.
+	if repo.Config.Mode == domain.ModeAutoPR && repo.Config.MaxOpenPRs > 0 {
 		openCount := o.countActiveRepoPRs(ctx, repo.ID)
 		for idx := range out.Findings {
 			if openCount >= repo.Config.MaxOpenPRs {
@@ -248,7 +250,9 @@ func (o *Orchestrator) SyncAndAuditRepository(
 			}
 			wf := wfByPath[f.WorkflowPath]
 			pr, prErr := o.openDraftPRForFinding(ctx, repo, wf, *f)
-			if prErr == nil {
+			if prErr != nil {
+				obs.Logger(ctx).Warn("draft creation withheld", slog.Int64("repo_id", repo.ID), slog.String("finding_id", f.ID), slog.String("error_code", string(apperr.CodeOf(prErr))))
+			} else {
 				openCount++
 				f.Status = domain.FindingPRCreated
 				out.OpenedDraftPRs = append(out.OpenedDraftPRs, pr)
@@ -273,65 +277,6 @@ func (o *Orchestrator) SyncAndAuditRepository(
 	}
 
 	return out, nil
-}
-
-func (o *Orchestrator) openDraftPRForFinding(ctx context.Context, repo domain.Repository, wf domain.WorkflowFile, f domain.Finding) (domain.OptimizationPR, error) {
-	parts := strings.SplitN(repo.FullName, "/", 2)
-	if len(parts) != 2 {
-		return domain.OptimizationPR{}, apperr.New(apperr.CodeInvalidInput, "ghapp.openDraftPRForFinding", "invalid repo name")
-	}
-	patched := f.PatchedYAML
-	if len(patched) == 0 {
-		pRes, err := o.patcher.PatchAndVerify(ctx, repo, wf, f)
-		if err != nil {
-			return domain.OptimizationPR{}, err
-		}
-		patched = pRes.PatchedYAML
-	}
-
-	shortFP := f.Fingerprint
-	if len(shortFP) > 8 {
-		shortFP = shortFP[:8]
-	}
-	branchName := fmt.Sprintf("%s%s-%s", TrimCIBranchPrefix, strings.ToLower(string(f.RuleID)), shortFP)
-
-	prRecord := domain.OptimizationPR{
-		ID:              obs.NewID(obs.PrefixPR),
-		FindingID:       f.ID,
-		RepoID:          repo.ID,
-		WorkflowPath:    f.WorkflowPath,
-		RuleID:          f.RuleID,
-		BranchName:      branchName,
-		State:           domain.PRStateDraft,
-		BenchmarkStatus: domain.BenchBenchmarking,
-	}
-
-	badge := o.confidence.RenderConfidenceBadge(f.RuleID, "github-actions")
-	prBody := benchmark.RenderPRBody(repo.FullName, f, prRecord, nil, badge)
-	prTitle := fmt.Sprintf("ci(trimci): %s (Est. -$%.0f/mo)", strings.ToLower(f.Title), f.EstMonthlySavingsUSD)
-
-	created, err := o.gh.OpenSignedDraftPR(
-		ctx,
-		repo.InstallationID,
-		repo,
-		branchName,
-		f.WorkflowPath,
-		patched,
-		prTitle,
-		prTitle,
-		prBody,
-	)
-	if err != nil {
-		return domain.OptimizationPR{}, err
-	}
-
-	prRecord.GitHubPRNumber = created.Number
-	prRecord.HeadSHA = created.HeadSHA
-	if o.store != nil {
-		_ = o.store.UpsertOptimizationPR(ctx, prRecord)
-		_ = o.store.UpdateFindingStatus(ctx, f.ID, domain.FindingPRCreated, nil)
-	}
-	return prRecord, nil
 }
 
 // HandleIssueCheckboxEdit processes user ticks inside the Zero-Login Control Center GitHub Issue.
@@ -365,7 +310,7 @@ func (o *Orchestrator) HandleIssueCheckboxEdit(ctx context.Context, repoID int64
 				continue
 			}
 			f, fErr := o.store.GetFinding(ctx, m.Target)
-			if fErr != nil || f.RuleID == domain.RuleConcurrencyCancel || f.RepoID != repoID || f.Status != domain.FindingOpen || repo.Config.Mode == domain.ModeReadOnly {
+			if fErr != nil || f.RuleID == domain.RuleConcurrencyCancel || f.RepoID != repoID || f.Status != domain.FindingOpen || repo.Config.Mode != domain.ModeAutoPR {
 				continue
 			}
 			wf, ok := wfMap[f.WorkflowPath]
@@ -453,6 +398,9 @@ func (o *Orchestrator) HandlePRCheckboxEdit(ctx context.Context, repoID int64, p
 // HandleBenchmarkRunCompleted drives the Silent Draft-PR 2-Pass Empirical Gate when CI finishes on `trimci/opt-*`.
 // HandleBenchmarkRunCompleted retains the old API but cannot verify delivery identity.
 func (o *Orchestrator) HandleBenchmarkRunCompleted(ctx context.Context, repoID int64, branchName string, runID int64, conclusion string, measuredSec, measuredBilledMins int, cacheVerified bool, failedStepName string, historicalFlakeRates map[string]float64) (benchmark.NextAction, error) {
+	if strings.HasPrefix(strings.TrimPrefix(branchName, "refs/heads/"), TrimCIBranchPrefix+"rollback-") {
+		return benchmark.ActionWait, nil
+	}
 	return benchmark.ActionWait, nil
 }
 
@@ -463,6 +411,9 @@ type benchmarkEvidenceGateway interface {
 
 // HandleBenchmarkDelivery only evaluates a matching completed job against same-job default-branch history.
 func (o *Orchestrator) HandleBenchmarkDelivery(ctx context.Context, repoID int64, branchName string, runID int64, attempt int, headSHA string) (benchmark.NextAction, error) {
+	if strings.HasPrefix(strings.TrimPrefix(branchName, "refs/heads/"), TrimCIBranchPrefix+"rollback-") {
+		return benchmark.ActionWait, nil
+	}
 	o.benchmarkMu.Lock()
 	defer o.benchmarkMu.Unlock()
 	if runID <= 0 || attempt <= 0 || headSHA == "" || !IsTrimCIBotBranch(branchName) {

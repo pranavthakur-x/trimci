@@ -91,21 +91,25 @@ type RefundOutcome struct {
 }
 
 type workspace struct {
-	ID            string
-	Name          string
-	Credits       int64
-	Members       map[int64]Member
-	Invites       map[string]Invite
-	Transactions  map[string]int64
-	Ledger        []CreditEntry
-	ScanClaims    map[int64]string
-	ScanClaimedAt map[int64]time.Time
-	PRClaims      map[string]string
+	InstalledPolicies map[int64]InstalledPolicy
+	AutoDays          map[int64]string
+	Decisions         map[string]ScanDecision
+	ID                string
+	Name              string
+	Credits           int64
+	Members           map[int64]Member
+	Invites           map[string]Invite
+	Transactions      map[string]int64
+	Ledger            []CreditEntry
+	ScanClaims        map[int64]string
+	ScanClaimedAt     map[int64]time.Time
+	PRClaims          map[string]string
 }
 type state struct {
-	Workspaces map[string]*workspace
-	Repos      map[int64]string
-	Payments   map[string]*StripePayment
+	Workspaces  map[string]*workspace
+	Repos       map[int64]string
+	GrantEpochs map[int64]int64
+	Payments    map[string]*StripePayment
 }
 
 func appendLedger(w *workspace, key, kind string, delta int64, ref, note string) {
@@ -152,6 +156,7 @@ func ceilProportionalCredits(totalCredits, refundedCents, totalCents int64) int6
 	}
 	return quo.Int64()
 }
+
 type Service struct {
 	mu      sync.Mutex
 	data    state
@@ -503,7 +508,7 @@ func (s *Service) credit(ctx context.Context, id string, amount int64, key strin
 			}
 			return nil
 		}
-		if debit && w.Credits < amount {
+		if debit && w.spendable() < amount {
 			return ErrInsufficientCredits
 		}
 		if !debit && w.Credits > math.MaxInt64-amount {
@@ -559,10 +564,30 @@ func (s *Service) Unbind(ctx context.Context, id string, repo int64) error {
 		if owner := d.Repos[repo]; owner != "" && owner != id {
 			return ErrForbidden
 		}
-		delete(d.Repos, repo)
+		if d.Repos[repo] != "" {
+			if d.GrantEpochs == nil {
+				d.GrantEpochs = make(map[int64]int64)
+			}
+			d.GrantEpochs[repo] = max(1, d.GrantEpochs[repo]) + 1
+			delete(d.Repos, repo)
+		}
 		return nil
 	})
 }
+
+// RepositoryGrant reads the binding and its generation under the same lock.
+func (s *Service) RepositoryGrant(ctx context.Context, repo int64) (workspace string, epoch int64, err error) {
+	err = s.read(ctx, func(d *state) error {
+		workspace = d.Repos[repo]
+		if workspace == "" {
+			return ErrNotFound
+		}
+		epoch = max(1, d.GrantEpochs[repo])
+		return nil
+	})
+	return
+}
+
 func (s *Service) WorkspaceForRepo(ctx context.Context, repo int64) (string, error) {
 	var id string
 	err := s.read(ctx, func(d *state) error { id = d.Repos[repo]; return nil })
@@ -624,7 +649,7 @@ func (s *Service) BindAndDebit(ctx context.Context, id string, repos []int64, sc
 				return ErrConflict
 			}
 		}
-		if w.Credits < amount {
+		if w.spendable() < amount {
 			return ErrInsufficientCredits
 		}
 		if w.ScanClaimedAt == nil {
@@ -755,7 +780,7 @@ func (s *Service) ReservePR(ctx context.Context, id, key, job string) (bool, err
 			process = owner == job
 			return nil
 		}
-		if w.Credits < 1 {
+		if w.spendable() < 1 {
 			return ErrInsufficientCredits
 		}
 		w.Credits--

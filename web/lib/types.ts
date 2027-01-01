@@ -55,6 +55,7 @@ export type ValidationCheck = {
 };
 
 export type RepoView = {
+  evidence_repo_id?: string;
   workflow_count?: number;
   usage: UsageDay[] | null;
   repository: Repository;
@@ -91,6 +92,7 @@ export type Finding = {
 };
 
 export type OptimizationPR = {
+  repo_id: number;
   id: string;
   finding_id: string;
   github_pr_number: number;

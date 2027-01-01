@@ -1,0 +1,19 @@
+{
+  "probe": "context",
+  "plan": {
+    "blocks": 6,
+    "margin": 2,
+    "tolerated_loss": 1,
+    "cap_cents": 100
+  },
+  "workloads": [
+    "example-1",
+    "example-2",
+    "example-3",
+    "example-4",
+    "example-5",
+    "example-6"
+  ],
+  "arm_cap_cents": 5,
+  "timeout_seconds": 20
+}

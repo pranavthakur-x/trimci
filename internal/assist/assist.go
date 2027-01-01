@@ -304,7 +304,13 @@ func localExplanation(finding domain.Finding) string {
 	return strings.TrimSpace(strings.Join(parts, " "))
 }
 
+type requestLimits struct{ remaining, reply int }
+
 func (c Client) request(ctx context.Context, body map[string]any) (message, error) {
+	return c.requestLimited(ctx, body, nil)
+}
+
+func (c Client) requestLimited(ctx context.Context, body map[string]any, limits *requestLimits) (message, error) {
 	base := NormalizeBaseURL(c.BaseURL)
 	body["model"] = c.EffectiveModel()
 	if _, hasStream := body["stream"]; !hasStream {
@@ -326,6 +332,14 @@ func (c Client) request(ctx context.Context, body map[string]any) (message, erro
 	if err != nil {
 		return message{}, err
 	}
+	maxReply := 1 << 20
+	if limits != nil {
+		limits.remaining -= len(payload)
+		if limits.remaining < 0 {
+			return message{}, errDecision
+		}
+		maxReply = limits.reply
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
 		return message{}, err
@@ -334,12 +348,17 @@ func (c Client) request(ctx context.Context, body map[string]any) (message, erro
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "TrimCI/1.0")
 
-	resp, err := c.httpClient(base, 25*time.Second).Do(req)
+	client := *c.httpClient(base, 25*time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return message{}, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxReply)+1))
+	if err != nil || len(raw) > maxReply {
+		return message{}, fmt.Errorf("invalid provider response size")
+	}
 	if resp.StatusCode >= 300 {
 		return message{}, parseUpstreamError(resp.StatusCode, raw)
 	}
@@ -348,7 +367,7 @@ func (c Client) request(ctx context.Context, body map[string]any) (message, erro
 			Message message `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {
+	if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) != 1 {
 		return message{}, fmt.Errorf("model response was empty")
 	}
 	return out.Choices[0].Message, nil

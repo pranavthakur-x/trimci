@@ -104,3 +104,53 @@ func TestWorkerPool_PanicRecoveryShieldAndStuckJobReaper(t *testing.T) {
 		t.Fatalf("expected reaped job state reset to available, got %s", afterReap.State)
 	}
 }
+
+func TestStaleClaimCannotCompleteOrFailReplacement(t *testing.T) {
+	ctx := t.Context()
+	q := queue.NewMemoryQueue()
+	id, err := q.Enqueue(ctx, queue.JobBenchmarkEval, 1, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, ok, err := q.ClaimNext(ctx, time.Now())
+	if err != nil || !ok {
+		t.Fatal("first claim", err)
+	}
+	if count, err := q.ReapStuckJobs(ctx, time.Now().Add(time.Minute)); err != nil || count != 1 {
+		t.Fatal("reclaim", err)
+	}
+	next, ok, err := q.ClaimNext(ctx, time.Now())
+	if err != nil || !ok {
+		t.Fatal("replacement", err)
+	}
+	if q.Complete(ctx, id, first.Attempt) != queue.ErrClaimLost || q.Fail(ctx, id, first.Attempt, nil, -1) != queue.ErrClaimLost {
+		t.Fatal("stale worker changed job")
+	}
+	if err := q.Complete(ctx, id, next.Attempt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckpointLease(t *testing.T) {
+	q := queue.NewMemoryQueue()
+	ctx := t.Context()
+	id, err := q.Enqueue(ctx, queue.JobEvidenceHistory, 3, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wp := queue.NewWorkerPool(q, time.Second)
+	wp.Register(queue.JobEvidenceHistory, func(ctx context.Context, j *queue.Job) error { return queue.Continue(2, time.Hour) })
+	if ok, err := wp.ProcessOne(ctx); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if _, ok, _ := q.ClaimNext(ctx, time.Now()); ok {
+		t.Fatal("early retry")
+	}
+	next, ok, err := q.ClaimNext(ctx, time.Now().Add(2*time.Hour))
+	if err != nil || !ok || next.ID != id || next.Attempt != 2 || string(next.Payload) != "2" {
+		t.Fatal(next, err)
+	}
+	if err := q.Advance(ctx, id, 1, []byte("3"), time.Second); err == nil {
+		t.Fatal("stale worker advanced cursor")
+	}
+}

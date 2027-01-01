@@ -1,6 +1,6 @@
 # TrimCI implementation plan
 
-Start with the [one-week execution plan](one-week-plan.md). It prioritizes an observed mismatch in the PR cancellation simulator and a step-level time breakdown. The broader pilot below continues with pricing, npm caching and post-merge outcomes.
+**Historical proposal.** Use the [production LLD](research/lld/production/README.md) and its [implementation order](research/lld/production/release.md) for current planning. This document and the [one-week plan](one-week-plan.md) preserve earlier proposals.
 
 **Recommendation** · Pilot one measurable GitHub Actions improvement with teams that own several repositories. Start on their current runners, with read-only access. Earn permission to open a draft PR by showing the evidence first.
 

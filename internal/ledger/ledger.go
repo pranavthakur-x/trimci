@@ -23,14 +23,14 @@ import (
 const DefaultObservationWindowDays = 14
 
 // ComputePostMergeRealizedSavings compares pre-merge baseline run costs against 14-day post-merge run costs
-// to produce audit-grade realized monthly savings (Anti-Churn Lock #3).
+// to project a signed gross change. It cannot establish a net billing reduction.
 //
 // Edge cases handled:
 //   - Unmerged PRs or nil MergedAt timestamps return ok=false.
 //   - Holiday/quiet weeks with 0 completed post-merge or pre-merge runs return ok=false (zero NaN/Inf).
 //   - Fork PR runs and sub-5s aborted/infrastructure-cancelled runs are excluded from run-cost medians.
 //   - Uses P50 median per-run cost so a single hung pre-merge outlier never inflates realized ROI claims.
-//   - Negative post-merge variance (e.g., team added new E2E suites) clamps RealizedMonthlyUSD to 0.00.
+//   - Negative values preserve observed cost increases.
 func ComputePostMergeRealizedSavings(
 	ctx context.Context,
 	pr domain.OptimizationPR,
@@ -61,12 +61,8 @@ func ComputePostMergeRealizedSavings(
 	postMergePerRun := medianFloat64(postRunCosts)
 
 	deltaPerRun := baselinePerRun - postMergePerRun
-	var realizedMonthly float64
-	if deltaPerRun > 0 {
-		monthlyRunCadence := (float64(len(postRunCosts)) / float64(windowDays)) * 30.0
-		realizedMonthly = roundCents(deltaPerRun * monthlyRunCadence)
-	}
-
+	monthlyRunCadence := float64(len(postRunCosts)) * 30 / float64(windowDays)
+	realizedMonthly := roundCents(deltaPerRun * monthlyRunCadence)
 	winStart := pr.MergedAt.UTC()
 	winEnd := winStart.Add(time.Duration(windowDays) * 24 * time.Hour)
 
@@ -105,6 +101,7 @@ func aggregateValidRunCosts(jobs []domain.WorkflowJob) []float64 {
 			continue
 		}
 		if math.IsNaN(j.EstimatedCostUSD) || math.IsInf(j.EstimatedCostUSD, 0) || j.EstimatedCostUSD < 0 {
+			incompleteRuns[j.RunID] = true
 			continue
 		}
 		byRun[j.RunID] += j.EstimatedCostUSD

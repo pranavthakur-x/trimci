@@ -153,8 +153,11 @@ type GuardrailReport struct {
 }
 
 func EvaluateWorkflowPRDiff(ctx context.Context, repo domain.Repository, path string, beforeYAML, afterYAML []byte, monthlyRuns float64) (GuardrailReport, error) {
-	if monthlyRuns <= 0 {
-		monthlyRuns = 150
+	if monthlyRuns == 0 {
+		return compare(ctx, repo, path, beforeYAML, afterYAML, Scenario{Public: !repo.IsPrivate})
+	}
+	if math.IsNaN(monthlyRuns) || monthlyRuns < 1 || monthlyRuns > 1_000_000 {
+		return GuardrailReport{}, apperr.New(apperr.CodeInvalidInput, "firewall.EvaluateWorkflowPRDiff", "Invalid monthly run count")
 	}
 	return Compare(ctx, repo, path, beforeYAML, afterYAML, Scenario{MonthlyRuns: int(math.Round(monthlyRuns)), Public: !repo.IsPrivate})
 }
@@ -163,6 +166,11 @@ func Compare(ctx context.Context, repo domain.Repository, path string, beforeYAM
 	if err := s.Normalize(); err != nil {
 		return GuardrailReport{}, err
 	}
+	return compare(ctx, repo, path, beforeYAML, afterYAML, s)
+}
+
+// compare accepts an empty scenario for live PRs where cadence and duration are unknown.
+func compare(ctx context.Context, repo domain.Repository, path string, beforeYAML, afterYAML []byte, s Scenario) (GuardrailReport, error) {
 	after, err := ParseScenarioWorkflow(ctx, path, afterYAML)
 	if err != nil {
 		return GuardrailReport{}, apperr.Wrap(apperr.CodeInvalidInput, "firewall.Compare", "Check the proposed workflow", err)
@@ -190,7 +198,10 @@ func Compare(ctx context.Context, repo domain.Repository, path string, beforeYAM
 		}
 	}
 	// Changes to triggers can affect cadence, but YAML alone cannot quantify by how much.
-	if !rep.Before.Partial && !rep.After.Partial {
+	if s.MonthlyRuns == 0 {
+		rep.Before.Partial, rep.After.Partial = true, true
+		rep.Regressions = append(rep.Regressions, jobChanges(rep.Before, rep.After)...)
+	} else if !rep.Before.Partial && !rep.After.Partial {
 		rep.MonthlyDeltaUSD = cents(rep.After.MonthlyUSD - rep.Before.MonthlyUSD)
 		rep.HasCostIncrease = rep.MonthlyDeltaUSD > 0
 		if rep.HasCostIncrease {
@@ -203,10 +214,14 @@ func Compare(ctx context.Context, repo domain.Repository, path string, beforeYAM
 		for _, risk := range rep.Regressions {
 			fmt.Fprintf(&b, "- %s\n", risk)
 		}
-		if rep.Before.Partial || rep.After.Partial {
-			b.WriteString("\nSome jobs could not be priced. No total is available.\n")
+		if s.MonthlyRuns == 0 {
+			b.WriteString("\nMonthly impact unknown. Measure run frequency and billed duration per job before estimating a cost change.\n")
+		} else {
+			if rep.Before.Partial || rep.After.Partial {
+				b.WriteString("\nSome jobs could not be priced. No total is available.\n")
+			}
+			fmt.Fprintf(&b, "\n_Assumes %d runs/month and %d billed minutes per job, before allowances. Trigger changes are unpriced._\n", s.MonthlyRuns, s.MinutesPerJob)
 		}
-		fmt.Fprintf(&b, "\n_Assumes %d runs/month and %d billed minutes per job, before allowances. Trigger changes are unpriced._\n", s.MonthlyRuns, s.MinutesPerJob)
 		rep.MarkdownComment = b.String()
 	}
 	return rep, nil

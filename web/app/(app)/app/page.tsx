@@ -16,7 +16,8 @@ import {
   SlidersHorizontal,
   TrendingDown,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { goals, type Goal } from "@/components/WorkflowEvidence";
+import { RecentScans, startScan } from "@/components/PublicScans";
 import { GitHubMark } from "@/components/Brand";
 import { RepoSelector } from "@/components/RepoSelector";
 import { SharedDependencies } from "@/components/SharedDependencies";
@@ -52,6 +53,7 @@ function Overview() {
   const [connecting, setConnecting] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [publicRepoInput, setPublicRepoInput] = useState("");
+  const [autoGoal, setAutoGoal] = useState<Goal | "">("");
   const [addingPublic, setAddingPublic] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
 
@@ -60,21 +62,9 @@ function Overview() {
     if (!target || addingPublic) return;
     setAddingPublic(true);
     try {
-      const res = await api<{ repository: string; status: string }>(
-        "/api/v1/github/repositories/public",
-        {
-          method: "POST",
-          body: JSON.stringify({ repo: target }),
-        },
-      );
-      setPublicRepoInput("");
-      await refresh();
-      showToast(
-        res.status === "completed"
-          ? `Analyzed ${res.repository} (read-only)`
-          : `Scanning ${res.repository} in background…`,
-      );
-      router.push(repoHref(res.repository));
+      const scan = await startScan(target, autoGoal || undefined);
+      setAutoGoal("");
+      router.push("/app/scans/" + scan.scan_id);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Could not add public repository",
@@ -182,7 +172,7 @@ function Overview() {
       note: priced ? "Open estimates may overlap" : "No priced findings yet",
     },
     {
-      title: "Measured savings",
+      title: "Projected cost change",
       value: measuredCount ? money(measured) : "—",
       unit: measuredCount ? "/mo" : "",
       icon: CircleCheck,
@@ -253,7 +243,7 @@ function Overview() {
                   Test any public GitHub repository (read-only)
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  Inspect real workflow runs, step timings, and verified diffs
+                  Inspect workflow runs, step timings, and AI investigation options
                   without installing the GitHub App.
                 </div>
               </div>
@@ -288,7 +278,7 @@ function Overview() {
               >
                 {addingPublic ? (
                   <>
-                    <Loader2 size={14} className="spin" /> Analyzing…
+                    <Loader2 size={14} className="spin" /> Starting scan…
                   </>
                 ) : (
                   <>
@@ -297,6 +287,15 @@ function Overview() {
                 )}
               </button>
             </form>
+            {canManage && <label style={{ width: "100%", fontSize: 13 }}>
+              Automatic AI on the first workflow{" "}
+              <select value={autoGoal} disabled={addingPublic || !session.workspace?.credits}
+                onChange={e => setAutoGoal(e.target.value as Goal | "")}>
+                <option value="">Off · Free scan</option>
+                {Object.entries(goals).map(([value, label]) => <option key={value} value={value}>{label} · up to 1 credit</option>)}
+              </select>
+              {autoGoal && <p>This scan may send anonymous job timings and workflow counts to the configured model. Only a verified result costs one credit.</p>}
+            </label>}
             <div
               style={{
                 width: "100%",
@@ -323,6 +322,7 @@ function Overview() {
             </div>
           </section>
         )}
+        {session.workspace && <RecentScans key={session.workspace.id} />}
         {loading ? (
           <p className="muted" role="status">
             Loading your workspace…

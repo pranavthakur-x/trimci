@@ -22,6 +22,8 @@ import (
 type JobKind string
 
 const (
+	JobEvidenceHistory      JobKind = "evidence_history"
+	JobInstalledAI          JobKind = "installed_ai"
 	JobRepoBackfillAndAudit JobKind = "repo_backfill_and_audit"
 	JobBenchmarkEval        JobKind = "pr_benchmark_eval"
 	JobCheckboxAction       JobKind = "checkbox_action"
@@ -45,12 +47,17 @@ type Job struct {
 	UpdatedAt      time.Time       `json:"updated_at"`
 }
 
+// Every claim increments attempt under the queue lock. It is also the ownership
+// generation, including when a worker restarts with the same process identity.
+var ErrClaimLost = apperr.New(apperr.CodeConflict, "queue.claim", "queue ownership changed")
+
 // Queue is the durable background task queue port (eliminating Redis via Postgres SKIP LOCKED).
 type Queue interface {
+	Advance(context.Context, string, int, json.RawMessage, time.Duration) error
 	Enqueue(ctx context.Context, kind JobKind, installationID int64, payload any, delay time.Duration) (string, error)
 	ClaimNext(ctx context.Context, now time.Time) (*Job, bool, error)
-	Complete(ctx context.Context, jobID string) error
-	Fail(ctx context.Context, jobID string, cause error, customDelay time.Duration) error
+	Complete(ctx context.Context, jobID string, attempt int) error
+	Fail(ctx context.Context, jobID string, attempt int, cause error, customDelay time.Duration) error
 	ReapStuckJobs(ctx context.Context, stuckBefore time.Time) (int, error)
 }
 
@@ -128,13 +135,19 @@ func (wp *WorkerPool) ProcessOne(ctx context.Context) (processed bool, err error
 	h, exists := wp.handlers[job.Kind]
 	if !exists {
 		execErr = apperr.New(apperr.CodeInvalidInput, "queue.WorkerPool.Execute", "unregistered job kind: "+string(job.Kind))
-		_ = wp.q.Fail(jobCtx, job.ID, execErr, 0)
+		execErr = errors.Join(execErr, wp.q.Fail(jobCtx, job.ID, job.Attempt, execErr, -1))
 		return true, execErr
 	}
 
 	execErr = invokeHandlerSafely(jobCtx, h, job)
+	if next, ok := execErr.(*continuation); ok {
+		execErr = wp.q.Advance(jobCtx, job.ID, job.Attempt, next.raw, next.delay)
+		return true, execErr
+	}
 	if execErr == nil {
-		_ = wp.q.Complete(jobCtx, job.ID)
+		if execErr = wp.q.Complete(jobCtx, job.ID, job.Attempt); execErr != nil {
+			return true, execErr
+		}
 		if wp.metrics != nil {
 			wp.metrics.RecordQueueJob(string(job.Kind), "completed")
 		}
@@ -148,7 +161,10 @@ func (wp *WorkerPool) ProcessOne(ctx context.Context) (processed bool, err error
 		retryDelay = -1
 		isDead = true
 	}
-	_ = wp.q.Fail(jobCtx, job.ID, execErr, retryDelay)
+	if err := wp.q.Fail(jobCtx, job.ID, job.Attempt, execErr, retryDelay); err != nil {
+		execErr = errors.Join(execErr, err)
+		return true, execErr
+	}
 	if wp.metrics != nil {
 		if isDead {
 			wp.metrics.RecordQueueJob(string(job.Kind), "dead")
@@ -267,25 +283,25 @@ func (mq *MemoryQueue) ClaimNext(_ context.Context, now time.Time) (*Job, bool, 
 	return nil, false, nil
 }
 
-func (mq *MemoryQueue) Complete(_ context.Context, jobID string) error {
+func (mq *MemoryQueue) Complete(_ context.Context, jobID string, attempt int) error {
 	mq.mu.Lock()
 	defer mq.mu.Unlock()
 	for _, j := range mq.jobs {
-		if j.ID == jobID {
+		if j.ID == jobID && j.State == "running" && j.Attempt == attempt {
 			j.State = "completed"
 			j.UpdatedAt = time.Now().UTC()
 			return nil
 		}
 	}
-	return nil
+	return ErrClaimLost
 }
 
-func (mq *MemoryQueue) Fail(_ context.Context, jobID string, cause error, customDelay time.Duration) error {
+func (mq *MemoryQueue) Fail(_ context.Context, jobID string, attempt int, cause error, customDelay time.Duration) error {
 	mq.mu.Lock()
 	defer mq.mu.Unlock()
 	now := time.Now().UTC()
 	for _, j := range mq.jobs {
-		if j.ID == jobID {
+		if j.ID == jobID && j.State == "running" && j.Attempt == attempt {
 			if cause != nil {
 				j.LastError = cause.Error()
 			}
@@ -303,7 +319,7 @@ func (mq *MemoryQueue) Fail(_ context.Context, jobID string, cause error, custom
 			return nil
 		}
 	}
-	return nil
+	return ErrClaimLost
 }
 
 // ReapStuckJobs recovers orphaned `running` jobs whose worker crashed or hung past `stuckBefore`.
@@ -424,32 +440,30 @@ func (pq *PostgresQueue) ClaimNext(ctx context.Context, now time.Time) (*Job, bo
 	return &j, true, nil
 }
 
-func (pq *PostgresQueue) Complete(ctx context.Context, jobID string) error {
-	_, err := pq.pool.Exec(ctx, `UPDATE job_queue SET state = 'completed', updated_at = now() WHERE id = $1`, jobID)
+func (pq *PostgresQueue) Complete(ctx context.Context, jobID string, attempt int) error {
+	tag, err := pq.pool.Exec(ctx, `UPDATE job_queue SET state='completed',updated_at=now()
+ WHERE id=$1 AND state='running' AND attempt=$2`, jobID, attempt)
+	if err == nil && tag.RowsAffected() != 1 {
+		return ErrClaimLost
+	}
 	return err
 }
 
-func (pq *PostgresQueue) Fail(ctx context.Context, jobID string, cause error, customDelay time.Duration) error {
-	errMsg := ""
+func (pq *PostgresQueue) Fail(ctx context.Context, jobID string, attempt int, cause error, customDelay time.Duration) error {
+	message := ""
 	if cause != nil {
-		errMsg = cause.Error()
+		message = cause.Error()
 	}
-	if customDelay < 0 {
-		_, err := pq.pool.Exec(ctx, `UPDATE job_queue SET state = 'dead', last_error = $2, updated_at = now() WHERE id = $1`, jobID, errMsg)
-		return err
+	if customDelay == 0 {
+		customDelay = computeExponentialBackoff(attempt)
 	}
-	backoff := customDelay
-	if backoff == 0 {
-		backoff = 5 * time.Second
+	tag, err := pq.pool.Exec(ctx, `UPDATE job_queue
+ SET state=CASE WHEN attempt>=max_attempts OR $5 THEN 'dead' ELSE 'available' END,
+ last_error=$3,run_at=now()+($4 * interval '1 millisecond'),updated_at=now()
+ WHERE id=$1 AND state='running' AND attempt=$2`, jobID, attempt, message, customDelay.Milliseconds(), customDelay < 0)
+	if err == nil && tag.RowsAffected() != 1 {
+		return ErrClaimLost
 	}
-	_, err := pq.pool.Exec(ctx, `
-		UPDATE job_queue
-		SET state = CASE WHEN attempt >= max_attempts THEN 'dead' ELSE 'available' END,
-		    last_error = $2,
-		    run_at = now() + ($3 * interval '1 millisecond'),
-		    updated_at = now()
-		WHERE id = $1
-	`, jobID, errMsg, backoff.Milliseconds())
 	return err
 }
 

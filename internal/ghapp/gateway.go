@@ -40,7 +40,7 @@ type CreatedPR struct {
 type GitHubGateway interface {
 	FetchRepositorySnapshot(ctx context.Context, installationID int64, owner, repo string) (domain.Repository, []domain.WorkflowFile, error)
 	FetchRecentTelemetry(ctx context.Context, installationID int64, repo domain.Repository, maxRuns int) ([]domain.WorkflowRun, []domain.WorkflowJob, []domain.CacheEvent, domain.CacheSnapshot, map[string]bool, error)
-	OpenSignedDraftPR(ctx context.Context, installationID int64, repo domain.Repository, branchName, filePath string, patchedYAML []byte, commitMsg, prTitle, prBody string) (CreatedPR, error)
+	OpenSignedDraftPR(ctx context.Context, installationID int64, repo domain.Repository, branchName, filePath, expectedBlob, expectedBase string, patchedYAML []byte, commitMsg, prTitle, prBody string, stage BeforeDraftSend) (CreatedPR, error)
 	UpdatePRBody(ctx context.Context, installationID int64, owner, repo string, prNumber int, body string) error
 	PromoteDraftPRReady(ctx context.Context, installationID int64, owner, repo string, prNumber int) error
 	ClosePRWithComment(ctx context.Context, installationID int64, owner, repo string, prNumber int, comment string) error
@@ -320,6 +320,10 @@ func (g *LiveGitHubGateway) ListInstallationRepositories(ctx context.Context, in
 }
 
 func (g *LiveGitHubGateway) clientFor(installationID int64) (*github.Client, *http.Client, error) {
+	return g.clientWithTransport(installationID, nil)
+}
+
+func (g *LiveGitHubGateway) clientWithTransport(installationID int64, wrap func(http.RoundTripper) http.RoundTripper) (*github.Client, *http.Client, error) {
 	cfg := g.snapshotConfig()
 	baseTransport := http.DefaultTransport
 	if cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil {
@@ -340,6 +344,9 @@ func (g *LiveGitHubGateway) clientFor(installationID int64) (*github.Client, *ht
 		hc = &http.Client{Transport: &tokenTransport{base: baseTransport, token: cfg.PersonalToken}, Timeout: 25 * time.Second}
 	}
 
+	if wrap != nil {
+		hc.Transport = wrap(hc.Transport)
+	}
 	opts := []github.ClientOptionsFunc{
 		github.WithHTTPClient(hc),
 		github.WithMaxSecondaryRateLimitRetryAfterDuration(30 * time.Second),
@@ -903,9 +910,10 @@ func (g *LiveGitHubGateway) OpenSignedDraftPR(
 	ctx context.Context,
 	installationID int64,
 	repo domain.Repository,
-	branchName, filePath string,
+	branchName, filePath, expectedBlob, expectedBase string,
 	patchedYAML []byte,
 	commitMsg, prTitle, prBody string,
+	stage BeforeDraftSend,
 ) (created CreatedPR, err error) {
 	ctx, span := obs.StartSpan(ctx, "ghapp.LiveGitHubGateway.OpenSignedDraftPR",
 		slog.String("repo", repo.FullName),
@@ -932,13 +940,23 @@ func (g *LiveGitHubGateway) OpenSignedDraftPR(
 	}
 	baseSHA := baseRef.Object.GetSHA()
 
+	if expectedBase != "" && baseSHA != expectedBase {
+		return CreatedPR{}, ErrDraftChanged
+	}
+	if installationID <= 0 || installationID != repo.InstallationID || !gitObject.MatchString(baseSHA) || !gitObject.MatchString(expectedBlob) || !workflowPath.MatchString(filePath) || !IsTrimCIBotBranch(branchName) {
+		return CreatedPR{}, errors.New("unverified draft source or installation")
+	}
+	original, blob, err := fetchRawRepoFile(ctx, gh, owner, repoName, filePath, baseSHA)
+	if err != nil || blob != expectedBlob || bytes.Equal(original, patchedYAML) || len(patchedYAML) == 0 {
+		return CreatedPR{}, errors.New("draft source changed or patch empty")
+	}
 	// 2. Create topic branch `refs/heads/trimci/opt-*`
 	_, cResp, brErr := gh.Git.CreateRef(ctx, owner, repoName, github.CreateRef{
 		Ref: "refs/heads/" + branchName,
 		SHA: baseSHA,
 	})
 	g.recordRate(installationID, cResp)
-	if brErr != nil && !strings.Contains(brErr.Error(), "Reference already exists") {
+	if brErr != nil {
 		return CreatedPR{}, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.OpenSignedDraftPR", "failed creating optimization branch", brErr)
 	}
 
@@ -948,7 +966,18 @@ func (g *LiveGitHubGateway) OpenSignedDraftPR(
 		return CreatedPR{}, gqlErr
 	}
 
+	if !gitObject.MatchString(commitSHA) {
+		return CreatedPR{}, errors.New("missing signed commit identity")
+	}
+	current, resp, err := gh.Git.GetRef(ctx, owner, repoName, "refs/heads/"+repo.DefaultBranch)
+	g.recordRate(installationID, resp)
+	if err != nil || current.GetObject().GetSHA() != baseSHA {
+		return CreatedPR{}, errors.New("draft base changed after commit")
+	}
 	// 4. Open Pull Request strictly with `Draft: true` so CODEOWNERS are NOT spammed before live CI verification!
+	if err := stage(baseSHA, commitSHA); err != nil {
+		return CreatedPR{}, err
+	}
 	draftTrue := true
 	pr, pResp, prErr := gh.PullRequests.Create(ctx, owner, repoName, &github.NewPullRequest{
 		Title: github.Ptr(prTitle),
@@ -959,9 +988,14 @@ func (g *LiveGitHubGateway) OpenSignedDraftPR(
 	})
 	g.recordRate(installationID, pResp)
 	if prErr != nil || pr == nil {
-		return CreatedPR{}, apperr.Wrap(apperr.CodeUpstreamGitHub, "ghapp.OpenSignedDraftPR", "failed opening Draft PR", prErr)
+		pr, err = reconcileReceipt(ctx, gh, owner, repoName, repo.ID, branchName, commitSHA, baseSHA, bodyDigest(prBody))
+		if err != nil {
+			return CreatedPR{}, err
+		}
 	}
-
+	if !matchesReceipt(pr, repo.ID, branchName, commitSHA, baseSHA, bodyDigest(prBody)) {
+		return CreatedPR{}, errors.New("draft receipt could not be verified")
+	}
 	return CreatedPR{
 		Number:     pr.GetNumber(),
 		NodeID:     pr.GetNodeID(),

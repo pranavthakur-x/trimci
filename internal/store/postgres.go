@@ -34,9 +34,9 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (ps *PostgresStor
 		pool.Close()
 		return nil, apperr.Wrap(apperr.CodeInternal, "store.NewPostgresStore", "postgres ping failed", pErr)
 	}
-	if _, mErr := pool.Exec(ctx, InitialMigrationSQL); mErr != nil {
+	if mErr := migrate(ctx, pool); mErr != nil {
 		pool.Close()
-		return nil, apperr.Wrap(apperr.CodeInternal, "store.NewPostgresStore", "failed running 001_init.sql migration", mErr)
+		return nil, apperr.Wrap(apperr.CodeInternal, "store.NewPostgresStore", "schema migration failed", mErr)
 	}
 	return &PostgresStore{pool: pool}, nil
 }
@@ -229,6 +229,7 @@ func (p *PostgresStore) UpsertRepository(ctx context.Context, repo domain.Reposi
 			root_lockfiles_json, has_yarn_zero_install, control_center_issue_num, backfill_status, governance_json, config_json
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (id) DO UPDATE SET
+			installation_id = EXCLUDED.installation_id,
 			full_name = EXCLUDED.full_name,
 			default_branch = EXCLUDED.default_branch,
 			is_private = EXCLUDED.is_private,
@@ -378,15 +379,16 @@ func (p *PostgresStore) RecordWorkflowRuns(ctx context.Context, runs []domain.Wo
 		_, qErr := p.pool.Exec(ctx, `
 			INSERT INTO workflow_runs (
 				id, repo_id, workflow_id, workflow_path, event, head_branch, head_sha, pr_number,
-				is_fork_pr, author_login, changed_files_json, run_attempt, status, conclusion, created_at, started_at, completed_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+				is_fork_pr, author_login, changed_files_json, run_attempt, status, conclusion, created_at, started_at, completed_at, jobs_incomplete
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 			ON CONFLICT (id, run_attempt, created_at) DO UPDATE SET
 				status = EXCLUDED.status,
 				conclusion = EXCLUDED.conclusion,
 				completed_at = EXCLUDED.completed_at,
-				changed_files_json = EXCLUDED.changed_files_json
+				changed_files_json = EXCLUDED.changed_files_json,
+				jobs_incomplete = EXCLUDED.jobs_incomplete
 		`, r.ID, r.RepoID, r.WorkflowID, r.WorkflowPath, r.Event, r.HeadBranch, r.HeadSHA, r.PRNumber,
-			r.IsForkPR, r.AuthorLogin, cfJSON, r.RunAttempt, r.Status, r.Conclusion, r.CreatedAt, r.StartedAt, r.CompletedAt)
+			r.IsForkPR, r.AuthorLogin, cfJSON, r.RunAttempt, r.Status, r.Conclusion, r.CreatedAt, r.StartedAt, r.CompletedAt, r.JobsIncomplete)
 		if qErr != nil {
 			return apperr.Wrap(apperr.CodeInternal, "store.RecordWorkflowRuns", "insert failed", qErr)
 		}

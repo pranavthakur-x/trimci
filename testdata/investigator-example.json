@@ -1,0 +1,5 @@
+[
+  {"goal":"feedback","expected":"gate","jobs":[{"seconds":91,"steps":[40,41]}]},
+  {"goal":"failure","expected":"failure","jobs":[{"seconds":13,"failed":true}]},
+  {"goal":"compute","expected":"context","jobs":[{"seconds":88},{"seconds":42}]}
+]

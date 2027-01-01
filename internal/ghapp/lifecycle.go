@@ -37,6 +37,9 @@ func (o *Orchestrator) HandleMergedOptimizationPR(ctx context.Context, repoID in
 	if err := o.store.UpsertOptimizationPR(ctx, pr); err != nil {
 		return err
 	}
+	if strings.HasPrefix(pr.BranchName, TrimCIBranchPrefix+"rollback-") {
+		return nil
+	}
 	if pr.FindingID != "" {
 		_ = o.store.UpdateFindingStatus(ctx, pr.FindingID, domain.FindingResolved, nil)
 	}
@@ -57,7 +60,7 @@ func (o *Orchestrator) RecomputeRealizedSavings(ctx context.Context, repoID int6
 	}
 	var candidates []domain.OptimizationPR
 	for _, pr := range prs {
-		if pr.State == domain.PRStateMerged && pr.MergedAt != nil && pr.WorkflowPath != "" && !time.Now().Before(pr.MergedAt.AddDate(0, 0, ledger.DefaultObservationWindowDays)) {
+		if measurementDue(pr, time.Now()) {
 			candidates = append(candidates, pr)
 		}
 	}
@@ -72,6 +75,10 @@ func (o *Orchestrator) RecomputeRealizedSavings(ctx context.Context, repoID int6
 	for _, rs := range existing {
 		seen[rs.PRID] = true
 	}
+	return o.measureWindow(ctx, repoID, candidates, seen, true)
+}
+
+func (o *Orchestrator) measureWindow(ctx context.Context, repoID int64, candidates []domain.OptimizationPR, seen map[string]bool, notify bool) error {
 	var earliest time.Time
 	for _, pr := range candidates {
 		start := pr.MergedAt.AddDate(0, 0, -ledger.DefaultObservationWindowDays)
@@ -120,6 +127,9 @@ func (o *Orchestrator) RecomputeRealizedSavings(ctx context.Context, repoID int6
 		}
 		if err := o.store.RecordRealizedSavings(ctx, rs); err != nil {
 			return err
+		}
+		if !notify {
+			continue
 		}
 		if repo, rErr := o.store.GetRepository(ctx, repoID); rErr == nil {
 			if parts := strings.SplitN(repo.FullName, "/", 2); len(parts) == 2 {
@@ -204,7 +214,7 @@ func (o *Orchestrator) HandleWorkflowCostCheckResult(ctx context.Context, repoID
 			}
 			reserved = true
 		}
-		rep, gErr := firewall.EvaluateWorkflowPRDiff(ctx, repo, path, before, after, 150)
+		rep, gErr := firewall.EvaluateWorkflowPRDiff(ctx, repo, path, before, after, 0)
 		if gErr != nil {
 			continue
 		}

@@ -15,6 +15,8 @@ var InitialMigrationSQL string
 // Both PostgresStore (production ACID + partitioned tables) and MemoryStore (zero-DB local & integration tests)
 // implement this exact contract.
 type Store interface {
+	ReceiptStore
+	ReserveDraft(context.Context, DraftIntent) (bool, error)
 	Ping(ctx context.Context) error
 
 	// Webhook Idempotency

@@ -559,7 +559,8 @@ func (s *Server) handleAPIGitHubRepositorySelection(w http.ResponseWriter, r *ht
 	for index, rp := range scans {
 		gw := s.gatewayForRepoSync(rp.InstallationID, s.userTokenForSession(user))
 		orch := ghapp.NewOrchestrator(st, ghapp.WithRepositoryIdentity(gw, rp.ID), s.cfg.Analyzer, s.cfg.Patcher, nil)
-		if _, e = orch.SyncAndAuditRepository(ctx, rp.InstallationID, rp.Owner, rp.Name, true); e != nil {
+		result, scanErr := orch.SyncAndAuditRepository(ctx, rp.InstallationID, rp.Owner, rp.Name, true)
+		if scanErr != nil {
 			for _, failed := range scans[index:] {
 				if record, getErr := st.GetRepository(ctx, failed.ID); getErr == nil {
 					record.BackfillStatus = "failed"
@@ -569,9 +570,10 @@ func (s *Server) handleAPIGitHubRepositorySelection(w http.ResponseWriter, r *ht
 			for _, scan := range scans[index:] {
 				_ = s.teams.FinishScan(context.WithoutCancel(ctx), a.ID, scan.ID, key, true)
 			}
-			writeAppError(w, e)
+			writeAppError(w, scanErr)
 			return
 		}
+		s.cfg.EvidenceCollector.ObserveHistory(ctx, gw, result.Repo, result.RunHints)
 		_ = s.teams.FinishScan(context.WithoutCancel(ctx), a.ID, rp.ID, key, false)
 	}
 	writeJSON(w, 200, s.buildDashboardSnapshot(r))
@@ -585,11 +587,11 @@ func parsePublicRepoSlug(raw string) (string, string, bool) {
 	s = strings.Trim(s, "/")
 	s = strings.TrimSuffix(s, ".git")
 	parts := strings.Split(s, "/")
-	if len(parts) < 2 {
+	if len(parts) != 2 && !(len(parts) >= 4 && parts[2] == "tree" && strings.HasPrefix(raw, "https://github.com/")) {
 		return "", "", false
 	}
 	owner, name := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-	if !reValidGitHubHandle.MatchString(owner) || name == "" || len(name) > 100 || strings.Contains(name, "..") {
+	if !reValidGitHubHandle.MatchString(owner) || name == "" || name == "." || len(name) > 100 || strings.Contains(name, "..") {
 		return "", "", false
 	}
 	for _, ch := range name {
@@ -598,113 +600,6 @@ func parsePublicRepoSlug(raw string) (string, string, bool) {
 		}
 	}
 	return owner, name, true
-}
-
-// handleAPIAddPublicRepository adds any public GitHub repository (owner/repo or URL) to the active
-// workspace in strictly read-only mode so users can test TrimCI on real public CI history immediately.
-func (s *Server) handleAPIAddPublicRepository(w http.ResponseWriter, r *http.Request) {
-	if !guard.VerifySameOriginBrowserPOST(r) {
-		teamError(w, teams.ErrForbidden)
-		return
-	}
-	user, ok := s.requireUser(w, r)
-	if !ok {
-		return
-	}
-	a, e := s.teamAccess(r)
-	if e != nil {
-		teamError(w, e)
-		return
-	}
-	if a.Role != "owner" && a.Role != "admin" {
-		teamError(w, teams.ErrForbidden)
-		return
-	}
-	var req struct {
-		Repo string `json:"repo"`
-	}
-	if !teamRead(w, r, &req) {
-		return
-	}
-	owner, name, valid := parsePublicRepoSlug(req.Repo)
-	if !valid {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"message": "Enter a public GitHub repository like owner/repo or https://github.com/owner/repo."})
-		return
-	}
-
-	ctx := r.Context()
-	st := s.activeStore()
-	gw := s.gatewayForRepoSync(0, s.userTokenForSession(user))
-
-	probeCtx, cancelProbe := context.WithTimeout(ctx, 12*time.Second)
-	repo, _, fErr := gw.FetchRepositorySnapshot(probeCtx, 0, owner, name)
-	cancelProbe()
-	if fErr != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"message": "Could not fetch public repository " + owner + "/" + name + " from GitHub."})
-		return
-	}
-	if repo.IsPrivate {
-		writeJSON(w, http.StatusForbidden, map[string]string{"message": "Only public repositories can be added here. Use Select repositories to connect private repositories via the GitHub App."})
-		return
-	}
-	if err := s.teams.Bind(ctx, a.ID, repo.ID); err != nil {
-		teamError(w, err)
-		return
-	}
-	if err := ghapp.EnsureOrgAndInstallation(ctx, st, 0, repo.OwnerGitHubID, owner, domain.ModeReadOnly); err != nil {
-		teamError(w, err)
-		return
-	}
-	repo.InstallationID = 0
-	repo.IsEnabled = true
-	repo.BackfillStatus = "scanning"
-	repo.Config = domain.DefaultRepoConfig()
-	repo.Config.Mode = domain.ModeReadOnly
-	if err := st.UpsertRepository(ctx, repo); err != nil {
-		teamError(w, err)
-		return
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				done <- apperr.New(apperr.CodeInternal, "web.publicRepoScan", "public repository scan panicked")
-			}
-		}()
-		scanCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		orch := ghapp.NewOrchestrator(st, ghapp.WithRepositoryIdentity(gw, repo.ID), s.cfg.Analyzer, s.cfg.Patcher, nil)
-		_, sErr := orch.SyncAndAuditRepository(scanCtx, 0, owner, name, true)
-		if sErr != nil {
-			if cur, gErr := st.GetRepository(context.Background(), repo.ID); gErr == nil {
-				cur.BackfillStatus = "failed"
-				_ = st.UpsertRepository(context.Background(), cur)
-			}
-		}
-		done <- sErr
-	}()
-
-	status := "scanning"
-	select {
-	case scanErr := <-done:
-		if scanErr != nil {
-			writeAppError(w, scanErr)
-			return
-		}
-		status = "completed"
-	case <-time.After(12 * time.Second):
-		status = "scanning"
-	case <-ctx.Done():
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"repository": repo.FullName,
-		"repo_id":    repo.ID,
-		"status":     status,
-		"dashboard":  s.buildDashboardSnapshot(r),
-	})
 }
 
 func (s *Server) gatewayForRepoSync(installationID int64, userToken string) ghapp.GitHubGateway {

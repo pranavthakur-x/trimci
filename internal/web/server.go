@@ -29,26 +29,29 @@ import (
 	"github.com/trimci/trimci/internal/obs"
 	"github.com/trimci/trimci/internal/patcher"
 	"github.com/trimci/trimci/internal/queue"
+	"github.com/trimci/trimci/internal/scans"
 	"github.com/trimci/trimci/internal/store"
 	"github.com/trimci/trimci/internal/teams"
 )
 
 // ServerConfig holds secrets and dependencies for the single-binary HTTP + Webhook + Embedded Web UI server.
 type ServerConfig struct {
-	GitHubWebhookSecret string
-	StripeWebhookSecret string
-	GitHubClientID      string
-	GitHubClientSecret  string
-	GitHubAppSlug       string
-	AppConfigPath       string
-	GitHubAPIBaseURL    string
-	GitHubWebBaseURL    string
-	SessionSecret       string
-	StripeSecretKey     string
-	StripePriceCredits  string
-	StripeAPIBaseURL    string
-	PublicBaseURL       string
-	MetricsToken        string
+	EvidenceWorkspaces    map[string]bool
+	EvidenceCollector     *ghapp.AttemptCollector
+	GitHubWebhookSecret   string
+	StripeWebhookSecret   string
+	GitHubClientID        string
+	GitHubClientSecret    string
+	GitHubAppSlug         string
+	AppConfigPath         string
+	GitHubAPIBaseURL      string
+	GitHubWebBaseURL      string
+	SessionSecret         string
+	StripeSecretKey       string
+	StripePriceCredits    string
+	StripeAPIBaseURL      string
+	PublicBaseURL         string
+	MetricsToken          string
 	OpenAIAPIKey          string
 	OpenAIBaseURL         string
 	OpenAIModel           string
@@ -56,20 +59,22 @@ type ServerConfig struct {
 	OpenAIReasoningEffort string
 	OnAIConfigChange      func(assist.Client)
 	PublicRatePerSec      float64
-	PublicBurst         int
-	Teams               *teams.Service
-	Store               store.Store
-	SessionStore        SessionStore
-	Metrics             *obs.Metrics
-	Alerts              *obs.AlertNotifier
-	Queue               queue.Queue
-	Analyzer            *analyzer.Engine
-	Patcher             *patcher.Engine
-	GitHub              ghapp.GitHubGateway
+	PublicBurst           int
+	Teams                 *teams.Service
+	Store                 store.Store
+	SessionStore          SessionStore
+	Metrics               *obs.Metrics
+	Alerts                *obs.AlertNotifier
+	Queue                 queue.Queue
+	Analyzer              *analyzer.Engine
+	Patcher               *patcher.Engine
+	GitHub                ghapp.GitHubGateway
 }
 
 // Server serves GitHub webhooks, Stripe webhooks, health probes, JSON APIs, and the embedded 5-pane Web Control Plane.
 type Server struct {
+	scans         scans.Store
+	publicReader  *ghapp.PublicReader
 	cfg           ServerConfig
 	mux           *http.ServeMux
 	ipLimiter     *guard.IPRateLimiter
@@ -177,7 +182,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/session", s.handleAPISession)
 	s.mux.HandleFunc("GET /api/v1/github/repositories", s.handleAPIGitHubRepositories)
 	s.mux.HandleFunc("POST /api/v1/github/repositories/selection", s.handleAPIGitHubRepositorySelection)
-	s.mux.HandleFunc("POST /api/v1/github/repositories/public", s.handleAPIAddPublicRepository)
+	s.registerPublicScans()
 	s.mux.HandleFunc("POST /api/v1/billing/checkout", s.handleBillingCheckout)
 	s.mux.HandleFunc("GET /api/v1/billing/ledger", s.handleBillingLedger)
 	s.mux.HandleFunc("POST /api/v1/findings/explain", s.handleAPIExplain)

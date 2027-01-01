@@ -17,7 +17,10 @@ import (
 // MemoryStore is a concurrency-safe, race-free in-memory implementation of Store
 // used for zero-dependency local demos, CLI servers, and high-speed integration test suites.
 type MemoryStore struct {
+	drafts       map[int64]map[string]bool
+	receipts     map[int64]map[string]scheduledReceipt
 	mu           sync.RWMutex
+	evidenceData pilotData
 	deliveries   map[string]time.Time
 	orgs         map[string]domain.Organization
 	installs     map[int64]domain.Installation
@@ -63,6 +66,9 @@ func (m *MemoryStore) DeleteRepositoryData(repoID int64) {
 	defer m.mu.Unlock()
 
 	delete(m.repos, repoID)
+	delete(m.drafts, repoID)
+	delete(m.receipts, repoID)
+	m.evidenceData.remove(repoID)
 	prefix := int64Key(repoID) + "|"
 	for k := range m.workflows {
 		if strings.HasPrefix(k, prefix) {
@@ -183,6 +189,9 @@ func (m *MemoryStore) UpsertInstallation(ctx context.Context, inst domain.Instal
 	defer span.End(nil)
 
 	m.mu.Lock()
+	if old, ok := m.installs[inst.ID]; ok && !sameSuspension(old.SuspendedAt, inst.SuspendedAt) {
+		m.rotateInstallation(inst.ID)
+	}
 	m.installs[inst.ID] = inst
 	m.mu.Unlock()
 	return nil
@@ -198,6 +207,9 @@ func (m *MemoryStore) SetInstallationSuspended(ctx context.Context, installation
 	if !ok {
 		return apperr.New(apperr.CodeNotFound, "store.SetInstallationSuspended", "installation not found")
 	}
+	if !sameSuspension(inst.SuspendedAt, suspendedAt) {
+		m.rotateInstallation(inst.ID)
+	}
 	inst.SuspendedAt = suspendedAt
 	m.installs[installationID] = inst
 	return nil
@@ -211,6 +223,9 @@ func (m *MemoryStore) SetRepositoriesEnabledForInstallation(ctx context.Context,
 	defer m.mu.Unlock()
 	for id, repo := range m.repos {
 		if repo.InstallationID == installationID {
+			if repo.IsEnabled != enabled {
+				m.evidenceData.rotate(id)
+			}
 			repo.IsEnabled = enabled
 			m.repos[id] = repo
 		}
@@ -258,6 +273,9 @@ func (m *MemoryStore) UpsertRepository(ctx context.Context, repo domain.Reposito
 		repo.DefaultBranch = "main"
 	}
 	m.mu.Lock()
+	if old, ok := m.repos[repo.ID]; ok && (old.IsPrivate != repo.IsPrivate || old.InstallationID != repo.InstallationID || old.IsEnabled != repo.IsEnabled || old.FullName != repo.FullName) {
+		m.evidenceData.rotate(repo.ID)
+	}
 	m.repos[repo.ID] = repo
 	m.mu.Unlock()
 	return nil
@@ -400,7 +418,7 @@ func (m *MemoryStore) RecordWorkflowJobs(ctx context.Context, jobs []domain.Work
 		existing := m.jobs[j.RepoID]
 		replaced := false
 		for i := range existing {
-			if existing[i].ID == j.ID {
+			if existing[i].ID == j.ID && existing[i].RunID == j.RunID && existing[i].RunAttempt == j.RunAttempt {
 				if len(j.Steps) == 0 {
 					j.Steps = existing[i].Steps
 				}

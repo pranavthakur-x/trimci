@@ -104,12 +104,13 @@ type Selection struct {
 	Job      string `json:"job"`
 }
 type Report struct {
-	Profile   *StepProfile `json:"profile,omitempty"`
-	Workflows []Workflow   `json:"workflows"`
-	Failures  []Failure    `json:"failures"`
-	Notes     []Note       `json:"notes"`
-	AINotice  string       `json:"ai_notice"`
-	Inspected []Selection  `json:"inspected"`
+	NotesHistorical bool         `json:"notes_historical,omitempty"`
+	Profile         *StepProfile `json:"profile,omitempty"`
+	Workflows       []Workflow   `json:"workflows"`
+	Failures        []Failure    `json:"failures"`
+	Notes           []Note       `json:"notes"`
+	AINotice        string       `json:"ai_notice"`
+	Inspected       []Selection  `json:"inspected"`
 }
 
 type entry struct {

@@ -1,5 +1,6 @@
 "use client";
 
+import { DraftApproval } from "@/components/DraftApproval";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
@@ -299,6 +300,10 @@ export default function IssuePage() {
                 onCopied={(msg) => showToast(msg)}
               />
             </div>
+          )}
+
+          {session.workspace?.role === "owner" && !pr && !isReplay && finding.status === "open" && finding.unified_diff_preview && !!rv.repository.installation_id && (
+            <DraftApproval key={session.workspace.id + findingID} repo={rv.repository.id} finding={findingID} />
           )}
 
           {(!isReplay || runEvidenceEnabled) && (

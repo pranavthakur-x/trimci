@@ -76,13 +76,13 @@ func TestComputePostMergeRealizedSavings_HappyAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected unmerged PR to return ok=false")
 	}
 
-	// Edge Case 3: Post-merge workload expanded (cost higher than baseline) -> clamps realized savings to $0.00
+	// Edge Case 3: Post-merge workload expanded (cost higher than baseline) retains the signed loss
 	heavierPost := []domain.WorkflowJob{
 		{ID: 701, RunID: 701, Conclusion: "success", DurationSeconds: 600, EstimatedCostUSD: 1.40},
 	}
 	rsClamp, okClamp := ledger.ComputePostMergeRealizedSavings(ctx, pr, preJobs, heavierPost, 14)
-	if !okClamp || rsClamp.RealizedMonthlyUSD != 0 {
-		t.Fatalf("expected negative variance to clamp RealizedMonthlyUSD to 0.00, got ok=%v val=%v", okClamp, rsClamp.RealizedMonthlyUSD)
+	if !okClamp || rsClamp.RealizedMonthlyUSD != -1.29 {
+		t.Fatalf("expected signed loss of 1.29, got ok=%v val=%v", okClamp, rsClamp.RealizedMonthlyUSD)
 	}
 }
 

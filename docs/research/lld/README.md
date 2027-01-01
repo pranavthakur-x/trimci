@@ -1,8 +1,10 @@
 # TrimCI low-level design · Find the job worth changing
 
+> **Current implementation plan** — Start with the [production LLD](production/README.md), [AI investigator](production/ai.md) and [release checklist](production/release.md). This document records the original evidence design and its limited first release.
+
 **Decision record, 1 January 2027 IST.** [Research and two new experiments](evidence.md) · [Critiques, fixes and remaining risks](critique.md) · [PostgreSQL prototype](contracts.sql) · [SQL tests](verify.sql) · [Timing replay](replay.py) · [Prior proposal](../implementation.md)
 
-This revision supersedes the earlier sequence for implementation. It is a design and a set of local experiments. It does not enable any new application behavior.
+The original design and local experiments below are preserved for reference. The production LLD supersedes this execution order.
 
 ## 1. Product contract
 

@@ -2,6 +2,8 @@
 
 This runbook covers staging deployment, persistent sessions, monitoring & alerts, PostgreSQL backups & recovery, Stripe billing reconciliation, and read-only field trial gates.
 
+See the [workflow evidence pilot](evidence-pilot.md) for workspace selection, collection limits, verification and rollback.
+
 ## 1. Staging Deployment
 
 1. Copy `.env.staging.example` to `.env.staging` and populate non-default secrets:

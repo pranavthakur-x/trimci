@@ -1,5 +1,7 @@
 # TrimCI · One-week implementation plan
 
+> **Historical schedule.** The [production LLD](research/lld/production/README.md) supersedes this plan. See the [full backlog and release criteria](research/lld/production/release.md).
+
 **Goal** · A developer can open a repository, see which steps consumed the most runner time, inspect two overlapping pull-request runs and review a specific YAML change. They can tell which numbers came from GitHub and which came from a simulation.
 
 **Scope** · One engineer, five build days and two days for validation and fixes within seven calendar days. Local, read-only pilot using existing data. This is the execution plan for the next week of work. The [longer roadmap](implementation-plan.md) still covers the cost guardrail, npm benchmarking, measured outcomes and shared workflows.

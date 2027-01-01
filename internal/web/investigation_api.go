@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
+
 	"net/http"
 	"regexp"
 	"strconv"
@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/trimci/trimci/internal/apperr"
 	"github.com/trimci/trimci/internal/domain"
 	"github.com/trimci/trimci/internal/guard"
 	"github.com/trimci/trimci/internal/investigation"
@@ -32,27 +33,29 @@ type reviewState struct {
 	inFlight map[string]bool
 }
 type reviewRecord struct {
-	ID          string               `json:"id"`
-	FindingID   string               `json:"finding_id,omitempty"`
-	Revision    uint64               `json:"revision,omitempty"`
-	Report      investigation.Report `json:"report"`
-	Patches     []*domain.Finding    `json:"patches"`
-	Decisions   map[int]string       `json:"decisions"`
-	Preferences map[string]int       `json:"preferences"`
-	Requests    []string             `json:"requests"`
-	Billing     *billingSummary      `json:"billing,omitempty"`
+	InputVersion string               `json:"input_version,omitempty"`
+	ID           string               `json:"id"`
+	FindingID    string               `json:"finding_id,omitempty"`
+	Revision     uint64               `json:"revision,omitempty"`
+	Report       investigation.Report `json:"report"`
+	Patches      []*domain.Finding    `json:"patches"`
+	Decisions    map[int]string       `json:"decisions"`
+	Preferences  map[string]int       `json:"preferences"`
+	Requests     []string             `json:"requests"`
+	Billing      *billingSummary      `json:"billing,omitempty"`
 }
 type billingSummary struct {
-	From         string  `json:"from"`
-	To           string  `json:"to"`
-	Actual       float64 `json:"actual"`
-	Gross        float64 `json:"gross"`
-	Discount     float64 `json:"discount"`
-	Estimated    float64 `json:"estimated"`
-	Minutes      float64 `json:"minutes"`
-	MatchedDays  int     `json:"matched_days"`
-	ImportedDays int     `json:"imported_days"`
-	ImportedAt   string  `json:"imported_at"`
+	Windows      []billingWindow `json:"windows,omitempty"`
+	From         string          `json:"from"`
+	To           string          `json:"to"`
+	Actual       float64         `json:"actual"`
+	Gross        float64         `json:"gross"`
+	Discount     float64         `json:"discount"`
+	Estimated    float64         `json:"estimated"`
+	Minutes      float64         `json:"minutes"`
+	MatchedDays  int             `json:"matched_days"`
+	ImportedDays int             `json:"imported_days"`
+	ImportedAt   string          `json:"imported_at"`
 }
 type reviewFeedback struct {
 	Note     int    `json:"note"`
@@ -136,9 +139,18 @@ func (s *Server) reviewRead(ctx context.Context, workspace string, repo int64) (
 	return cloneReview(s.reviews.data[workspace+":"+strconv.FormatInt(repo, 10)]), nil
 }
 func (s *Server) registerInvestigationRoutes() {
+	s.mux.HandleFunc("POST /api/v2/repositories/{repo}/pulls/{number}/rollback", s.draftApproval)
+	s.mux.HandleFunc("POST /api/v2/repositories/{repo}/findings/{finding}/draft", s.draftApproval)
+	s.mux.HandleFunc("GET /api/v1/investigation/evidence/ai", s.handleEvidence)
+	s.mux.HandleFunc("POST /api/v1/investigation/evidence/ai", s.handleEvidence)
+	s.mux.HandleFunc("GET /api/v1/investigation/evidence", s.handleEvidence)
+	s.mux.HandleFunc("GET /api/v1/investigation/evidence/workflows", s.handleEvidence)
+	s.mux.HandleFunc("GET /api/v1/investigation/evidence/jobs", s.handleEvidence)
+	s.mux.HandleFunc("POST /api/v1/investigation/evidence/feedback", s.handleEvidence)
 	s.mux.HandleFunc("GET /api/v1/investigation", s.getInvestigation)
 	s.mux.HandleFunc("POST /api/v1/investigation", s.postInvestigation)
 	s.mux.HandleFunc("POST /api/v1/investigation/decision", s.decideInvestigation)
+	s.mux.HandleFunc("GET /api/v1/investigation/billing", s.readBilling)
 	s.mux.HandleFunc("POST /api/v1/investigation/billing", s.importInvestigationBilling)
 }
 func (s *Server) investigationAccess(w http.ResponseWriter, r *http.Request, repo int64, write bool) (teams.Access, bool) {
@@ -224,7 +236,19 @@ func (s *Server) getInvestigation(w http.ResponseWriter, r *http.Request) {
 		teamError(w, e)
 		return
 	}
-	if rec.ID != "" {
+	if rec.ID == "" {
+		respondInvestigation(w, report, rec)
+		return
+	}
+	version, err := s.reviewVersion(r, a.ID, in)
+	if apperr.IsCode(err, apperr.CodeNotFound) || apperr.IsCode(err, apperr.CodeUnauthorized) {
+		teamError(w, teams.ErrNotFound)
+		return
+	}
+	if err != nil || rec.InputVersion != version {
+		report.NotesHistorical = true
+		rec = reviewRecord{ID: rec.ID, Billing: rec.Billing}
+	} else {
 		report.Notes = rec.Report.Notes
 		report.Inspected = rec.Report.Inspected
 		report.AINotice = rec.Report.AINotice
@@ -279,6 +303,14 @@ func (s *Server) postInvestigation(w http.ResponseWriter, r *http.Request) {
 	if e != nil {
 		teamError(w, e)
 		return
+	}
+	version, err := s.reviewVersion(r, a.ID, in)
+	if err != nil {
+		teamError(w, err)
+		return
+	}
+	if prev.InputVersion != version {
+		prev = reviewRecord{ID: prev.ID, Revision: prev.Revision, Billing: prev.Billing}
 	}
 	selected := prev.FindingID
 	if p.FindingID != nil {
@@ -378,6 +410,20 @@ func (s *Server) postInvestigation(w http.ResponseWriter, r *http.Request) {
 	}
 	refund := func() { _ = s.teams.Grant(context.WithoutCancel(r.Context()), a.ID, 1, "refund:"+id) }
 	report, e := investigation.Build(r.Context(), in)
+	if version != "" {
+		latest, readErr := s.investigationInput(r.Context(), p.RepoID)
+		if readErr != nil {
+			refund()
+			teamError(w, readErr)
+			return
+		}
+		current, checkErr := s.reviewVersion(r, a.ID, latest)
+		if checkErr != nil || current != version {
+			refund()
+			teamError(w, teams.ErrConflict)
+			return
+		}
+	}
 	if e != nil || report.AINotice != "" {
 		refund()
 		if e != nil {
@@ -395,7 +441,7 @@ func (s *Server) postInvestigation(w http.ResponseWriter, r *http.Request) {
 		// A failed review in a new context must not expose or retain old notes or decisions.
 		report.Notes = []investigation.Note{}
 		report.Inspected = []investigation.Selection{}
-		reset := reviewRecord{ID: id, FindingID: selected, Report: report, Decisions: map[int]string{}, Billing: prev.Billing}
+		reset := reviewRecord{InputVersion: version, ID: id, FindingID: selected, Report: report, Decisions: map[int]string{}, Billing: prev.Billing}
 		e = s.reviewUpdate(r.Context(), a.ID, p.RepoID, func(v *reviewRecord) error {
 			if v.ID != prev.ID || v.Revision != prev.Revision {
 				return teams.ErrConflict
@@ -411,7 +457,7 @@ func (s *Server) postInvestigation(w http.ResponseWriter, r *http.Request) {
 		respondInvestigation(w, report, reset)
 		return
 	}
-	rec := reviewRecord{ID: id, FindingID: selected, Report: report, Decisions: map[int]string{}, Billing: prev.Billing}
+	rec := reviewRecord{InputVersion: version, ID: id, FindingID: selected, Report: report, Decisions: map[int]string{}, Billing: prev.Billing}
 	if sameContext {
 		rec.Preferences = prev.Preferences
 		rec.Requests = append(rec.Requests, prev.Requests...)
@@ -460,8 +506,21 @@ func (s *Server) decideInvestigation(w http.ResponseWriter, r *http.Request) {
 		teamError(w, teams.ErrInvalid)
 		return
 	}
+	var version string
+	if s.cfg.EvidenceWorkspaces[a.ID] {
+		in, err := s.investigationInput(r.Context(), p.RepoID)
+		if err != nil {
+			teamError(w, err)
+			return
+		}
+		version, err = s.reviewVersion(r, a.ID, in)
+		if err != nil {
+			teamError(w, err)
+			return
+		}
+	}
 	e := s.reviewUpdate(r.Context(), a.ID, p.RepoID, func(v *reviewRecord) error {
-		if v.ID == "" || p.ReviewID != v.ID {
+		if v.ID == "" || p.ReviewID != v.ID || v.InputVersion != version {
 			return teams.ErrConflict
 		}
 		if p.Note < 0 || p.Note >= len(v.Report.Notes) {
@@ -500,133 +559,6 @@ func (s *Server) decideInvestigation(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
-
-type usageItem struct {
-	Date         string   `json:"date"`
-	Product      string   `json:"product"`
-	SKU          string   `json:"sku"`
-	Quantity     *float64 `json:"quantity"`
-	UnitType     string   `json:"unitType"`
-	PricePerUnit *float64 `json:"pricePerUnit"`
-	Gross        *float64 `json:"grossAmount"`
-	Discount     *float64 `json:"discountAmount"`
-	Net          *float64 `json:"netAmount"`
-	Organization string   `json:"organizationName"`
-	Repository   string   `json:"repositoryName"`
-}
-
-func (s *Server) importInvestigationBilling(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.URL.Query().Get("repo_id"), 10, 64)
-	a, ok := s.investigationAccess(w, r, id, true)
-	if !ok {
-		return
-	}
-	if a.Role != "owner" && a.Role != "admin" {
-		teamError(w, teams.ErrForbidden)
-		return
-	}
-	in, e := s.investigationInput(r.Context(), id)
-	if e != nil {
-		teamError(w, e)
-		return
-	}
-	var payload struct {
-		Usage []usageItem `json:"usageItems"`
-	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024+1))
-	if dec.Decode(&payload) != nil || len(payload.Usage) > 20000 {
-		teamError(w, teams.ErrInvalid)
-		return
-	}
-	var trailing any
-	if dec.Decode(&trailing) != io.EOF {
-		teamError(w, teams.ErrInvalid)
-		return
-	}
-	days := completeBillingDays(in.Jobs)
-	matched := map[string]bool{}
-	imported := map[string]bool{}
-	b := billingSummary{ImportedAt: time.Now().UTC().Format(time.RFC3339)}
-	for _, v := range payload.Usage {
-		d, err := time.Parse("2006-01-02", v.Date)
-		if err != nil || v.Product != "Actions" || !strings.EqualFold(v.UnitType, "minutes") {
-			continue
-		}
-		name := strings.TrimSpace(v.Repository)
-		if !strings.Contains(name, "/") {
-			name = strings.TrimSpace(v.Organization) + "/" + name
-		}
-		if !strings.EqualFold(name, in.Repo.FullName) {
-			continue
-		}
-		owner, _, _ := strings.Cut(in.Repo.FullName, "/")
-		if v.Organization != "" && !strings.EqualFold(strings.TrimSpace(v.Organization), owner) {
-			teamError(w, teams.ErrInvalid)
-			return
-		}
-		if v.Quantity == nil || v.Gross == nil || v.Net == nil || v.Discount == nil || v.PricePerUnit == nil || !finiteNonnegative(*v.Quantity) || !finiteNonnegative(*v.Gross) || !finiteNonnegative(*v.Discount) || !finiteNonnegative(*v.Net) || !finiteNonnegative(*v.PricePerUnit) {
-			teamError(w, teams.ErrInvalid)
-			return
-		}
-		// Individual report rows should reconcile within one cent of currency rounding.
-		if math.Abs(*v.Gross-*v.Discount-*v.Net) > 0.010000001 || math.Abs(*v.Quantity**v.PricePerUnit-*v.Gross) > 0.010000001 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "Usage amounts do not reconcile with the quantity, price and discount."})
-			return
-		}
-		imported[v.Date] = true
-		if _, ok := days[v.Date]; !ok {
-			continue
-		}
-		b.Actual += *v.Net
-		b.Gross += *v.Gross
-		b.Discount += *v.Discount
-		b.Minutes += *v.Quantity
-		matched[v.Date] = true
-		date := d.Format("2006-01-02")
-		if b.From == "" || date < b.From {
-			b.From = date
-		}
-		if b.To == "" || date > b.To {
-			b.To = date
-		}
-	}
-	for day := range matched {
-		b.Estimated += days[day]
-	}
-	b.MatchedDays = len(matched)
-	b.ImportedDays = len(imported)
-	if b.MatchedDays == 0 {
-		writeJSON(w, 400, map[string]string{"message": "No fully priced Actions usage days for this repository match recorded job days. Import a report covering the same dates and configure missing runner rates."})
-		return
-	}
-	if e = s.reviewUpdate(r.Context(), a.ID, id, func(v *reviewRecord) error { v.Billing = &b; return nil }); e != nil {
-		teamError(w, e)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"billing": b})
-}
-
-// Exclude an entire day if any recorded non-fork job has an unknown rate.
-func completeBillingDays(jobs []domain.WorkflowJob) map[string]float64 {
-	days := map[string]float64{}
-	incomplete := map[string]bool{}
-	for _, j := range jobs {
-		if j.IsForkPR || j.StartedAt.IsZero() {
-			continue
-		}
-		day := j.StartedAt.UTC().Format(time.DateOnly)
-		if !j.RateKnown {
-			incomplete[day] = true
-			continue
-		}
-		days[day] += j.EstimatedCostUSD
-	}
-	for day := range incomplete {
-		delete(days, day)
-	}
-	return days
-}
-func finiteNonnegative(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 }
 
 var (
 	credentialAssignment = regexp.MustCompile(`(?i)\b(?:password|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["']?[^\s,"']{4,}`)

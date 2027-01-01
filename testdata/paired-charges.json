@@ -1,0 +1,83 @@
+{
+  "currency": "USD",
+  "invoice_cents": 20,
+  "rows": [
+    {
+      "line_id": "example-1-baseline",
+      "kind": "baseline",
+      "block": "example-1",
+      "cents": 2
+    },
+    {
+      "line_id": "example-1-candidate",
+      "kind": "candidate",
+      "block": "example-1",
+      "cents": 1
+    },
+    {
+      "line_id": "example-2-baseline",
+      "kind": "baseline",
+      "block": "example-2",
+      "cents": 2
+    },
+    {
+      "line_id": "example-2-candidate",
+      "kind": "candidate",
+      "block": "example-2",
+      "cents": 1
+    },
+    {
+      "line_id": "example-3-baseline",
+      "kind": "baseline",
+      "block": "example-3",
+      "cents": 2
+    },
+    {
+      "line_id": "example-3-candidate",
+      "kind": "candidate",
+      "block": "example-3",
+      "cents": 1
+    },
+    {
+      "line_id": "example-4-baseline",
+      "kind": "baseline",
+      "block": "example-4",
+      "cents": 2
+    },
+    {
+      "line_id": "example-4-candidate",
+      "kind": "candidate",
+      "block": "example-4",
+      "cents": 1
+    },
+    {
+      "line_id": "example-5-baseline",
+      "kind": "baseline",
+      "block": "example-5",
+      "cents": 2
+    },
+    {
+      "line_id": "example-5-candidate",
+      "kind": "candidate",
+      "block": "example-5",
+      "cents": 1
+    },
+    {
+      "line_id": "example-6-baseline",
+      "kind": "baseline",
+      "block": "example-6",
+      "cents": 2
+    },
+    {
+      "line_id": "example-6-candidate",
+      "kind": "candidate",
+      "block": "example-6",
+      "cents": 1
+    },
+    {
+      "line_id": "example-model",
+      "kind": "model",
+      "cents": 2
+    }
+  ]
+}

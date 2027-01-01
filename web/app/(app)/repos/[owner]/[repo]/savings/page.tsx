@@ -5,12 +5,14 @@ import { useParams } from "next/navigation";
 import { motion } from "motion/react";
 import { NumberTicker } from "@/components/MotionPrimitives";
 import { RepoHeader } from "@/components/RepoHeader";
+import { BilledSavings } from "@/components/BilledSavings";
+import { DraftApproval } from "@/components/DraftApproval";
 import { useWorkspace } from "@/components/WorkspaceProvider";
 import { findRepo, money, money3 } from "@/lib/format";
 
 export default function RepoSavingsPage() {
   const params = useParams<{ owner: string; repo: string }>();
-  const { dashboard, error, loading } = useWorkspace();
+  const { dashboard, error, loading, session } = useWorkspace();
   if (loading || !dashboard)
     return (
       <div className="page-body">
@@ -36,9 +38,10 @@ export default function RepoSavingsPage() {
     <>
       <RepoHeader dash={dashboard} rv={rv} tab="savings" />
       <div className="page-body">
+        <BilledSavings key={rv.repository.id} repo={rv.repository.id} canImport={session.workspace?.role === "owner" || session.workspace?.role === "admin"} />
         {!rows.length ? (
           <div className="card empty-state">
-            <h2>No measured savings yet</h2>
+            <h2>No post-merge observations yet</h2>
             <p>
               TrimCI compares successful runs of the same workflow over the 14 days before and after a merge.
               Both windows need job data.
@@ -46,13 +49,19 @@ export default function RepoSavingsPage() {
           </div>
         ) : (
           <div className="card">
+            <p>Signed gross projections from before and after the merge. Negative values indicate higher costs. Billing and causality are unverified.</p>
+            {rows.some(row => row.post_merge_cost_per_run > row.baseline_cost_per_run) && <p role="alert">A workflow became more expensive per run. Further drafts for that workflow are blocked pending review.</p>}
+            {session.workspace?.role === "owner" && rows.filter(row => row.post_merge_cost_per_run > row.baseline_cost_per_run).map(row => {
+              const pr = dashboard.prs.find(item => item.id === row.pr_id && item.repo_id === rv.repository.id);
+              return pr ? <DraftApproval key={pr.id} repo={rv.repository.id} rollback={pr.github_pr_number} /> : null;
+            })}
             <table className="data-table">
               <thead>
                 <tr>
                   <th>Before</th>
                   <th>After</th>
                   <th>Runs</th>
-                  <th className="col-num">Saved</th>
+                  <th className="col-num">Projected monthly change</th>
                 </tr>
               </thead>
               <tbody>

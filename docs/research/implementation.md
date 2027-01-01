@@ -1,6 +1,6 @@
 # Implementing the CI investigator
 
-**Updated design** · The [low-level design](lld/README.md) supersedes this rollout sequence. Review the [repeat-run and timing evidence](lld/evidence.md) and the [failure cases](lld/critique.md) before implementation.
+**Updated design** · The [production LLD](lld/production/README.md) supersedes this rollout sequence. See the [AI investigator contract](lld/production/ai.md), [original low-level design](lld/README.md), [repeat-run and timing evidence](lld/evidence.md) and [failure cases](lld/critique.md).
 
 [Product rationale](production-architecture.md) · [Replay with real timing data](replay.html) · [Measurement definitions](measurement-study.md) · [Comparative research](reference-implementations.md)
 

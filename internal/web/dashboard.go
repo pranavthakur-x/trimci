@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +53,7 @@ func recentUsage(now time.Time, jobs []domain.WorkflowJob) []usageDay {
 
 // repoSnapshotView enriches a Repository with its latest 10 GB cache cliff telemetry for the UI.
 type repoSnapshotView struct {
+	EvidenceRepoID   string            `json:"evidence_repo_id,omitempty"`
 	WorkflowCount    *int              `json:"workflow_count,omitempty"`
 	Usage            []usageDay        `json:"usage"`
 	Repository       domain.Repository `json:"repository"`
@@ -110,6 +112,9 @@ func (s *Server) buildDashboardSnapshot(r *http.Request) dashboardResponse {
 	now := time.Now().UTC()
 	for _, r := range repos {
 		rv := repoSnapshotView{Repository: r}
+		if s.cfg.EvidenceWorkspaces[active.ID] && r.InstallationID > 0 {
+			rv.EvidenceRepoID = strconv.FormatInt(r.ID, 10)
+		}
 		if files, err := st.ListWorkflowFiles(ctx, r.ID); err == nil {
 			count := len(files)
 			rv.WorkflowCount = &count

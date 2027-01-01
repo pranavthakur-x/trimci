@@ -213,7 +213,7 @@ func RenderControlCenterIssue(repo domain.Repository, findings []domain.Finding,
 
 	b.WriteString("### Repository settings\n")
 	fmt.Fprintf(&b, "- [%s] Automatically open draft PRs with at most **%d active at once** <!-- trimci:setting:auto_pr -->\n",
-		boolMark(repo.Config.Mode != domain.ModeReadOnly && repo.Config.MaxOpenPRs > 0), repo.Config.MaxOpenPRs)
+		boolMark(repo.Config.Mode == domain.ModeAutoPR && repo.Config.MaxOpenPRs > 0), repo.Config.MaxOpenPRs)
 	fmt.Fprintf(&b, "- [%s] Verify PRs silently as **Draft PRs** before requesting review <!-- trimci:setting:draft_first -->\n",
 		boolMark(repo.Config.OpenAsDraftFirst))
 	fmt.Fprintf(&b, "- [%s] Enable **PR Cost Guardrail** comments on `.github/workflows/*` edits <!-- trimci:setting:cost_guardrail -->\n",

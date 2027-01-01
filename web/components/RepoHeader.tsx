@@ -96,7 +96,7 @@ export function RepoHeader({
         )}
         {dash.realized_savings?.some((s) => s.repo_id === rv.repository.id) && (
           <span>
-            <strong>{money(confirmed)}</strong> measured / mo
+            <strong>{money(confirmed)}</strong> projected / mo
           </span>
         )}
       </div>
